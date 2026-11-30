@@ -1,14 +1,12 @@
 import asyncio
 import gzip
 import hashlib
-from io import BytesIO
 import json
 from pathlib import Path
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
-from zipfile import ZipFile
 
 from aiohttp import web
 
@@ -21,6 +19,7 @@ FILENAME = "斗破苍穹_蝶_dpdievex.safetensors"
 CHECKPOINT = b"small test checkpoint"
 API = "/v2/curated-resources/" + RESOURCE
 BUNDLE = API + "/download-files/00000000-0000-4000-8000-000000000000"
+WEIGHT_ID = "e623ef82-1bfe-4135-bd68-7d1396533d76"
 
 
 class WebsiteTransferTests(unittest.IsolatedAsyncioTestCase):
@@ -40,6 +39,7 @@ class WebsiteTransferTests(unittest.IsolatedAsyncioTestCase):
         )
         self.expires = "2099-01-01T00:00:00Z"
         self.ticket_requests = 0
+        self.ticket_paths = []
         self.download_body = CHECKPOINT
         self.download_headers = {}
         self.download_status = 200
@@ -47,8 +47,8 @@ class WebsiteTransferTests(unittest.IsolatedAsyncioTestCase):
         self.ticket_error = "SITE_BUSY"
         self.download_requests = 0
         self.bundle_requests = 0
-        self.bundle_body = b""
-        self.bundle_preparations = 0
+        self.standalone = True
+        self.weight_on_second_page = False
         self.transfer_connections = []
         self.first_started = asyncio.Event()
         self.release_first = None
@@ -76,10 +76,11 @@ class WebsiteTransferTests(unittest.IsolatedAsyncioTestCase):
         async def ticket(request):
             self.assertEqual(request.headers.get("Authorization"), "Bearer account-token")
             self.ticket_requests += 1
+            self.ticket_paths.append(request.path)
             self.transfer_connections.append(request.transport)
             if self.ticket_status != 200:
                 return web.json_response({"code": self.ticket_error}, status=self.ticket_status)
-            return web.json_response({"downloadPath": request.path + "/file?ticket=1." + "x" * 43})
+            return web.json_response({"downloadPath": request.path.removesuffix("/ticket") + "/file?ticket=1." + "x" * 43})
 
         async def download(request):
             self.download_requests += 1
@@ -100,20 +101,27 @@ class WebsiteTransferTests(unittest.IsolatedAsyncioTestCase):
             return web.Response(body=self.download_body, status=self.download_status, headers=self.download_headers)
 
         async def files(request):
-            return web.json_response({"files": [], "groups": [], "bundle": {
+            self.assertEqual(request.headers.get("Authorization"), "Bearer visitor-token")
+            is_second_resource = request.match_info["id"] == SECOND_RESOURCE
+            on_later_page = self.weight_on_second_page and not request.query.get("cursor")
+            weight = {
+                "fileId": WEIGHT_ID, "purpose": "lora_weight", "access": "membership",
+                "displayName": "second.safetensors" if is_second_resource else FILENAME,
+                "modelVersion": "v001", "sizeBytes": 6 if is_second_resource else len(CHECKPOINT),
+                "downloadAvailable": True,
+            }
+            return web.json_response({
+                "files": [weight] if self.standalone and not on_later_page else [],
+                "nextCursor": "weight+page/2" if on_later_page else None,
+                "groups": [], "bundle": {
                 "fileId": BUNDLE.rsplit("/", 1)[-1], "purpose": "download_package", "access": "membership",
-                "displayName": "release.zip", "sizeBytes": len(self.bundle_body), "downloadAvailable": bool(self.bundle_body),
+                "displayName": "release.zip", "sizeBytes": 200, "downloadAvailable": True,
             }})
 
         async def bundle_ticket(request):
             self.assertEqual(request.headers.get("Authorization"), "Bearer account-token")
             self.bundle_requests += 1
-            if self.bundle_requests <= self.bundle_preparations:
-                return web.json_response({"status": "PREPARING"}, status=202)
-            return web.json_response({"downloadPath": BUNDLE + "/file?ticket=1." + "a" * 43})
-
-        async def bundle_download(request):
-            return web.Response(body=self.bundle_body, content_type="application/zip")
+            return web.json_response({"status": "PREPARING"}, status=202)
 
         app.router.add_post("/v1/device-sessions/register", guest)
         app.router.add_get("/v2/curated-resources/{id}", detail)
@@ -121,9 +129,10 @@ class WebsiteTransferTests(unittest.IsolatedAsyncioTestCase):
         app.router.add_get("/v1/accounts/download-membership", membership)
         app.router.add_post("/v2/curated-resources/{id}/private-download", ticket)
         app.router.add_get("/v2/curated-resources/{id}/private-download/file", download)
-        app.router.add_get(API + "/download-files", files)
+        app.router.add_get("/v2/curated-resources/{id}/download-files", files)
         app.router.add_post(BUNDLE + "/ticket", bundle_ticket)
-        app.router.add_get(BUNDLE + "/file", bundle_download)
+        app.router.add_post("/v2/curated-resources/{id}/download-files/" + WEIGHT_ID + "/ticket", ticket)
+        app.router.add_get("/v2/curated-resources/{id}/download-files/" + WEIGHT_ID + "/file", download)
         runner = web.AppRunner(app)
         await runner.setup()
         self.addAsyncCleanup(runner.cleanup)
@@ -140,6 +149,14 @@ class WebsiteTransferTests(unittest.IsolatedAsyncioTestCase):
         await self.site.get_weight(RESOURCE, session, allow_download=True)
         self.assertEqual(len(self.transfer_connections), 2)
         self.assertIs(*self.transfer_connections)
+        self.assertEqual(self.ticket_paths, [f"{API}/download-files/{WEIGHT_ID}/ticket"])
+
+    async def test_standalone_download_can_find_current_weight_on_later_page(self):
+        self.weight_on_second_page = True
+        session = await self.site.login("test-account", "local-test-credential")
+        name, _, _ = await self.site.get_weight(RESOURCE, session, allow_download=True)
+        self.assertEqual((self.root / name).read_bytes(), CHECKPOINT)
+        self.assertEqual(self.ticket_paths, [f"{API}/download-files/{WEIGHT_ID}/ticket"])
 
     async def test_direct_download_reports_received_bytes_before_the_response_finishes(self):
         self.release_download_remainder = asyncio.Event()
@@ -249,40 +266,22 @@ class WebsiteTransferTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.ticket_requests, 1)
         self.assertEqual(self.bundle_requests, 0)
 
-    async def test_unavailable_weight_uses_official_zip_and_installs_only_pinned_member(self):
-        self.download_status = 502
-        self.bundle_preparations = 1
-        archive = BytesIO()
-        with ZipFile(archive, "w") as bundle:
-            bundle.writestr("release/" + FILENAME, CHECKPOINT)
-            bundle.writestr("说明.txt", "Example attachment")
-        self.bundle_body = archive.getvalue()
+    async def test_zip_only_uses_no_ticket_and_reports_missing_standalone_weight(self):
+        self.standalone = False
         session = await self.site.login("test-account", "local-test-credential")
-        progress = []
-        with patch("heiyao_import.ZIP_POLL_INTERVAL", 0):
-            name, _, reused = await self.site.import_weight(
-                RESOURCE, session, allow_download=True,
-                progress=lambda phase, received=0, total=None: progress.append((phase, received, total)),
-            )
-        self.assertFalse(reused)
-        self.assertEqual((self.root / name).read_bytes(), CHECKPOINT)
-        self.assertEqual(self.bundle_requests, 2)
-        self.assertEqual(list(self.root.rglob("*.zip")), [])
-        self.assertEqual(list(self.root.rglob("说明.txt")), [])
-        self.assertEqual(list(self.root.rglob("*.part")), [])
-        self.assertIn(("zip_prepare", 0, None), progress)
-        self.assertIn(("zip", len(self.bundle_body), len(self.bundle_body)), progress)
-        self.assertEqual(progress[-1][0], "extract")
-
-    async def test_official_zip_with_same_name_and_size_but_wrong_sha_is_rejected(self):
-        self.download_status = 502
-        archive = BytesIO()
-        with ZipFile(archive, "w") as bundle:
-            bundle.writestr(FILENAME, b"X" * len(CHECKPOINT))
-        self.bundle_body = archive.getvalue()
-        session = await self.site.login("test-account", "local-test-credential")
-        with self.assertRaisesRegex(HeiyaoError, "SHA-256"):
+        with self.assertRaises(HeiyaoError) as error:
             await self.site.get_weight(RESOURCE, session, allow_download=True)
+        self.assertEqual(error.exception.code, "STANDALONE_WEIGHT_UNAVAILABLE")
+        self.assertFalse((await self.site.detail(RESOURCE))["available"])
+        self.assertEqual(self.ticket_requests, 0)
+        self.assertEqual(self.bundle_requests, 0)
+
+    async def test_zip_response_to_weight_ticket_is_rejected_without_bundle_request(self):
+        self.download_headers = {"Content-Type": "application/zip"}
+        session = await self.site.login("test-account", "local-test-credential")
+        with self.assertRaisesRegex(HeiyaoError, "登记权重"):
+            await self.site.get_weight(RESOURCE, session, allow_download=True)
+        self.assertEqual(self.bundle_requests, 0)
         self.assertEqual(list(self.root.rglob("*.safetensors")), [])
         self.assertEqual(list(self.root.rglob("*.part")), [])
 

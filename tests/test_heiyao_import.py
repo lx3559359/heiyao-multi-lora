@@ -23,11 +23,13 @@ class WebsiteImportTests(unittest.TestCase):
         self.assertIsNone(lookup_id(f"https://example.org/#lora/{ROLE}"))
 
     def test_ticket_is_bound_to_requested_resource_and_origin(self):
-        path = f"/v2/curated-resources/{ROLE}/private-download/file?ticket=10." + "x" * 43
-        self.assertEqual(safe_ticket(ROLE, path), path)
-        for unsafe in ("https://evil.invalid" + path, path + "&redirect=x", path.replace(ROLE, "different")):
+        file_id = "e623ef82-1bfe-4135-bd68-7d1396533d76"
+        path = f"/v2/curated-resources/{ROLE}/download-files/{file_id}/file?ticket=10." + "x" * 43
+        self.assertEqual(safe_ticket(ROLE, file_id, path), path)
+        for unsafe in ("https://evil.invalid" + path, path + "&redirect=x",
+                       path.replace(ROLE, "different"), path.replace(file_id, ROLE)):
             with self.assertRaises(HeiyaoError):
-                safe_ticket(ROLE, unsafe)
+                safe_ticket(ROLE, file_id, unsafe)
 
     def test_local_alias_only_reused_if_checksum_matches(self):
         project_temp = pathlib.Path.cwd() / "temp"

@@ -26,11 +26,8 @@ export async function websiteRequest(path, body, signal) {
 
 const downloadPhases = {
     prepare: "正在准备下载",
-    zip_prepare: "正在等待官网打包",
     file: "正在下载权重",
-    zip: "正在下载官网 ZIP",
     verify: "正在校验权重",
-    extract: "正在解压和校验权重",
 };
 
 function sizeText(bytes) {
@@ -63,7 +60,6 @@ export async function websiteDownload(path, body, container, title) {
                 message += " · " + sizeText(received) + " / " + sizeText(total) + " · " + percent + "%";
             } else {
                 bar.removeAttribute("value");
-                if (phase === "zip") message += " · 已下载 " + sizeText(received);
             }
             description.textContent = message;
         } catch {

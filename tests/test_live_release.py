@@ -31,8 +31,12 @@ class LiveReleaseTests(unittest.IsolatedAsyncioTestCase):
         )
 
         async def read(path):
-            if path.endswith("/private-download/status"):
-                return {"available": True}
+            if path.endswith("/download-files"):
+                return {"files": [{
+                    "fileId": "22222222-2222-2222-2222-222222222222",
+                    "displayName": "新角色.safetensors", "purpose": "lora_weight", "access": "membership",
+                    "modelVersion": "v012", "sizeBytes": 21, "downloadAvailable": True,
+                }]}
             return {"id": RESOURCE_ID, "title": TITLE, "tags": ["LoRA"], "summary": self.summary}
 
         async def search(query):

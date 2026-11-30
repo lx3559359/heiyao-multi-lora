@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import re
 from secrets import token_urlsafe
 from tempfile import NamedTemporaryFile
@@ -12,8 +12,6 @@ from time import monotonic
 from urllib.parse import urlencode, urlsplit
 from uuid import uuid4
 from weakref import WeakValueDictionary
-from zipfile import BadZipFile, ZipFile
-from zlib import error as ZlibError
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar
 
@@ -25,8 +23,6 @@ UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 VERSION = r"(?<![A-Za-z0-9])v\d{1,5}(?!\d)"
 CHUNK_SIZE = 1024 * 1024
 MAX_DOWNLOADS = 2
-ZIP_POLL_INTERVAL = 5
-ZIP_WAIT_LIMIT = 30 * 60
 INDEX_REFRESH_INTERVAL = 60
 WEIGHT_NAME = re.compile(r'[^\\/:*?"<>|\x00-\x1f]+\.safetensors', re.I)
 TOKEN = re.compile(r"[A-Za-z0-9._~-]{1,4096}")
@@ -136,9 +132,8 @@ def membership_view(data):
             "used": used, "remaining": None if unlimited else remaining, "unlimited": unlimited}
 
 
-def safe_ticket(resource_id, path, *, bundle_id=None):
-    directory = f"download-files/{bundle_id}" if bundle_id else "private-download"
-    prefix = f"{CATALOG}/{resource_id}/{directory}/file?ticket="
+def safe_ticket(resource_id, file_id, path):
+    prefix = f"{CATALOG}/{resource_id}/download-files/{file_id}/file?ticket="
     if not isinstance(path, str) or not re.fullmatch(re.escape(prefix) + r"\d{1,12}\.[A-Za-z0-9_-]{43}", path):
         raise HeiyaoError("官网返回的下载授权无效", 502)
     return path
@@ -178,23 +173,6 @@ def verify_weight(path, resource):
 
 def fingerprint(stat):
     return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-
-
-def extract_weight(archive, pending, resource):
-    try:
-        with ZipFile(archive) as bundle:
-            weights = [file for file in bundle.infolist() if not file.is_dir()
-                       and PurePosixPath(file.filename).name in resource.weight_names()]
-            if len(weights) != 1 or weights[0].file_size != resource.size:
-                raise HeiyaoError("官网 ZIP 未包含唯一且大小匹配的登记权重", 409)
-            digest = hashlib.sha256()
-            with bundle.open(weights[0]) as source, pending.open("wb") as output:
-                while part := source.read(CHUNK_SIZE):
-                    digest.update(part)
-                    output.write(part)
-            return digest.hexdigest()
-    except (BadZipFile, NotImplementedError, RuntimeError, ZlibError) as error:
-        raise HeiyaoError("官网 ZIP 无法读取或校验未通过", 502) from error
 
 
 def matching_weight(root, resource):
@@ -545,9 +523,7 @@ class Site:
     async def detail(self, resource_id):
         resource = await self.resource(resource_id)
         existing = await asyncio.to_thread(self.local_weight, resource)
-        available = bool(existing)
-        if not existing:
-            available = (await self.read(f"{CATALOG}/{resource_id}/private-download/status")).get("available") is True
+        available = bool(existing or await self.standalone_weight_id(resource))
         return {"title": resource.title, "version": resource.version, "prompt": resource.prompt,
                 "head_prompt": resource.head_prompt, "bytes": resource.size, "local": bool(existing), "available": available}
 
@@ -566,23 +542,14 @@ class Site:
                 raise HeiyaoError("官网登录已过期，请重新登录", 401, "LOGIN_REQUIRED") from error
             raise
 
-    async def ticket(self, key, resource, bundle_id=None):
+    async def ticket(self, key, resource, file_id):
         if key not in self.download_tickets:
             self.download_tickets[key] = None
             try:
-                endpoint = f"{CATALOG}/{resource.id}/private-download"
-                if bundle_id:
-                    endpoint = f"{CATALOG}/{resource.id}/download-files/{bundle_id}/ticket"
-                started = asyncio.get_running_loop().time()
-                while True:
-                    async with self.ticket_lock:
-                        result = await self.json(endpoint, self.account(key[0]), post=True)
-                    if not bundle_id or result.get("status") != "PREPARING":
-                        break
-                    await asyncio.sleep(ZIP_POLL_INTERVAL)
-                    if asyncio.get_running_loop().time() - started >= ZIP_WAIT_LIMIT:
-                        raise HeiyaoError("官网 ZIP 仍在准备，请稍后再试", 409, "ZIP_PREPARING")
-                self.download_tickets[key] = safe_ticket(resource.id, result.get("downloadPath"), bundle_id=bundle_id)
+                endpoint = f"{CATALOG}/{resource.id}/download-files/{file_id}/ticket"
+                async with self.ticket_lock:
+                    result = await self.json(endpoint, self.account(key[0]), post=True)
+                self.download_tickets[key] = safe_ticket(resource.id, file_id, result.get("downloadPath"))
             except HeiyaoError as error:
                 if error.status < 500:
                     self.download_tickets.pop(key, None)
@@ -596,18 +563,31 @@ class Site:
                               409, "NEW_TICKET_REQUIRED")
         return path
 
-    async def bundle(self, resource):
-        try:
-            listing = await self.read(f"{CATALOG}/{resource.id}/download-files")
-        except HeiyaoError:
-            return None
-        bundle = listing.get("bundle")
-        if (isinstance(bundle, dict) and bundle.get("purpose") == "download_package"
-                and bundle.get("access") == "membership" and bundle.get("downloadAvailable") is True
-                and re.fullmatch(UUID, str(bundle.get("fileId")))
-                and type(bundle.get("sizeBytes")) is int and bundle["sizeBytes"] >= resource.size):
-            return bundle
-        return None
+    async def standalone_weight_id(self, resource):
+        endpoint = f"{CATALOG}/{resource.id}/download-files"
+        names = resource.weight_names()
+        weights, seen = set(), set()
+        path = endpoint
+        while True:
+            listing = await self.read(path)
+            files = listing.get("files")
+            if not isinstance(files, list):
+                raise HeiyaoError("官网文件清单响应异常，请稍后重试", 502)
+            for file in files:
+                if (isinstance(file, dict) and file.get("purpose") == "lora_weight"
+                        and file.get("access") == "membership" and file.get("downloadAvailable") is True
+                        and file.get("displayName") in names
+                        and type(file.get("sizeBytes")) is int and file["sizeBytes"] == resource.size
+                        and (resource.version == "官网发布版" or file.get("modelVersion") in (None, resource.version))
+                        and re.fullmatch(UUID, str(file.get("fileId")))):
+                    weights.add(file["fileId"])
+            cursor = listing.get("nextCursor")
+            if cursor is None:
+                return next(iter(weights)) if len(weights) == 1 else None
+            if not isinstance(cursor, str) or not 0 < len(cursor) <= 1024 or cursor in seen:
+                raise HeiyaoError("官网文件清单分页响应异常，请稍后重试", 502)
+            seen.add(cursor)
+            path = endpoint + "?" + urlencode({"cursor": cursor})
 
     async def get_weight(self, resource_id, handle, *, allow_download=False, renew_ticket=False):
         name, resource, reused = await self.import_weight(
@@ -630,43 +610,31 @@ class Site:
             if not destination.resolve().is_relative_to(self.root) or destination.exists():
                 raise HeiyaoError("本地同名权重已存在，请先核对文件版本", 409)
             self.account(handle)
-            key = (handle, resource.id, resource.sha256)
             async with self.download_slots:
-                try:
-                    await self.transfer(key, resource, destination, renew_ticket, progress=progress)
-                except HeiyaoError as error:
-                    if error.code != "WEIGHT_RESPONSE_UNAVAILABLE":
-                        raise
-                    if progress is not None:
-                        progress("zip_prepare")
-                    bundle = await self.bundle(resource)
-                    if bundle is None:
-                        raise error
-                    bundle_key = (*key, bundle["fileId"])
-                    await self.transfer(bundle_key, resource, destination, renew_ticket, bundle, progress=progress)
-                    self.download_tickets.pop(key, None)
+                file_id = await self.standalone_weight_id(resource)
+                if file_id is None:
+                    raise HeiyaoError("官网暂无与此版本匹配的独立 LoRA 权重", 409, "STANDALONE_WEIGHT_UNAVAILABLE")
+                key = (handle, resource.id, resource.sha256, file_id)
+                await self.transfer(key, resource, destination, renew_ticket, file_id, progress=progress)
             return destination.relative_to(self.root).as_posix(), resource, False
 
-    async def transfer(self, key, resource, destination, renew_ticket, bundle=None, *, progress=None):
+    async def transfer(self, key, resource, destination, renew_ticket, file_id, *, progress=None):
         if renew_ticket and self.download_tickets.get(key) is None:
             self.download_tickets.pop(key, None)
-        path = await self.ticket(key, resource, bundle["fileId"] if bundle else None)
+        path = await self.ticket(key, resource, file_id)
         try:
-            await self.download(path, resource, destination, bundle=bundle, progress=progress)
+            await self.download(path, resource, destination, progress=progress)
         except HeiyaoError as error:
             if error.code == "NEW_TICKET_REQUIRED":
                 self.download_tickets[key] = None
             raise
         self.download_tickets.pop(key, None)
 
-    async def download(self, path, resource, destination, *, bundle=None, progress=None):
+    async def download(self, path, resource, destination, *, progress=None):
         destination.parent.mkdir(parents=True, exist_ok=True)
         length = 0
         digest = hashlib.sha256()
         pending = None
-        archive = None
-        # The ZIP listing gives total uncompressed bytes, so allow room for archive headers.
-        maximum = bundle["sizeBytes"] + 8 * CHUNK_SIZE if bundle else resource.size
         try:
             async with self.http().get(SITE + path, headers={"Accept-Encoding": "identity"}, allow_redirects=False,
                                        timeout=ClientTimeout(total=900, sock_read=50)) as response:
@@ -676,45 +644,26 @@ class Site:
                 encoded = response.headers.get("Content-Encoding", "identity").lower() != "identity"
                 size = None if encoded else response.content_length
                 if response.status != 200:
-                    unavailable = response.status in (301, 302, 303, 307, 308, 404, 500, 502, 504)
-                    code = "WEIGHT_RESPONSE_UNAVAILABLE" if not bundle and unavailable else "DOWNLOAD_RESPONSE_ERROR"
-                    raise HeiyaoError(f"官网下载文件返回 HTTP {response.status}", 502, code)
-                if not bundle and (response.content_type in ("application/zip", "text/html", "application/json")
-                                   or size is not None and size != resource.size):
-                    raise HeiyaoError("官网单文件响应与登记权重不符", 502, "WEIGHT_RESPONSE_UNAVAILABLE")
-                if bundle and size is not None and size > maximum:
-                    raise HeiyaoError("官网 ZIP 超过下载清单大小", 502)
-                phase = "zip" if bundle else "file"
-                total = size if bundle else resource.size
+                    raise HeiyaoError(f"官网下载文件返回 HTTP {response.status}", 502, "DOWNLOAD_RESPONSE_ERROR")
+                if (response.content_type in ("application/zip", "application/x-zip-compressed",
+                                              "text/html", "application/json")
+                        or size is not None and size != resource.size):
+                    raise HeiyaoError("官网单文件响应与登记权重不符", 502, "DOWNLOAD_RESPONSE_ERROR")
                 if progress is not None:
-                    progress(phase, 0, total)
+                    progress("file", 0, resource.size)
                 with NamedTemporaryFile(dir=destination.parent, suffix=".part", delete=False) as file:
                     pending = Path(file.name)
                     async for part in response.content.iter_chunked(CHUNK_SIZE):
                         length += len(part)
-                        if length > maximum:
-                            code = "IMPORT_ERROR" if bundle else "WEIGHT_RESPONSE_UNAVAILABLE"
-                            raise HeiyaoError("官网下载文件超过登记大小", 502, code)
-                        if not bundle:
-                            digest.update(part)
+                        if length > resource.size:
+                            raise HeiyaoError("官网下载文件超过登记大小", 502, "DOWNLOAD_RESPONSE_ERROR")
+                        digest.update(part)
                         file.write(part)
                         if progress is not None:
-                            progress(phase, length, total)
+                            progress("file", length, resource.size)
             if progress is not None:
-                progress("extract" if bundle else "verify")
-            verified = digest.hexdigest()
-            if bundle:
-                archive, pending = pending, None
-                with NamedTemporaryFile(dir=destination.parent, suffix=".part", delete=False) as file:
-                    pending = Path(file.name)
-                extraction = asyncio.create_task(asyncio.to_thread(extract_weight, archive, pending, resource))
-                try:
-                    verified = await asyncio.shield(extraction)
-                except asyncio.CancelledError:
-                    await asyncio.gather(extraction, return_exceptions=True)
-                    raise
-                length = pending.stat().st_size
-            if length != resource.size or verified != resource.sha256:
+                progress("verify")
+            if length != resource.size or digest.hexdigest() != resource.sha256:
                 raise HeiyaoError("权重大小或 SHA-256 校验失败", 409)
             if destination.exists():
                 raise HeiyaoError("导入位置已出现同名权重", 409)
@@ -724,5 +673,3 @@ class Site:
         finally:
             if pending:
                 pending.unlink(missing_ok=True)
-            if archive:
-                archive.unlink(missing_ok=True)
