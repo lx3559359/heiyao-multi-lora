@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 
 from aiohttp import web
 
-from .heiyao_import import HeiyaoError, Site, UUID, WEIGHT_INDEX_URL
+from .heiyao_import import HeiyaoError, Site, UUID
 from .heiyao_versions import inspect_slot
 from .prompt_stack import lora_key
 from .runtime_storage import lora_catalog, resolve_lora
@@ -29,7 +29,7 @@ def register_website_routes(app, routes, package, state, library, head_library, 
     if root is None:
         return False
     site = Site(root, state, index_path=package / "data" / "heiyao_verified_weights.json",
-                local_loras=partial(lora_catalog, root, extensions), index_url=WEIGHT_INDEX_URL)
+                local_loras=partial(lora_catalog, root, extensions))
     app.on_cleanup.append(site.close)
     transfers = {}
 

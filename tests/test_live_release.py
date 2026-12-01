@@ -18,10 +18,8 @@ class LiveReleaseTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.site = Site.__new__(Site)
         self.site.index = {}
-        self.site.bundled_index = {}
         self.site.local_loras = lambda: {}
         self.site.compare_lock = asyncio.Lock()
-        self.site.index_url = None
         self.site.website_pins = {}
         self.site.local_fingerprints = {}
         self.summary = (
@@ -45,7 +43,7 @@ class LiveReleaseTests(unittest.IsolatedAsyncioTestCase):
         self.site.read = read
         self.site.search = search
 
-    async def test_new_release_uses_official_registration_without_a_github_pin(self):
+    async def test_new_release_uses_official_registration_without_a_bundled_pin(self):
         model = await self.site.resource(RESOURCE_ID)
         self.assertEqual((model.name, model.version, model.size, model.sha256), ("新角色.safetensors", "v012", 21, "a" * 64))
         self.assertEqual((model.prompt, model.head_prompt), (SHORT, HEAD))

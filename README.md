@@ -32,6 +32,6 @@
 
 ## 发布
 
-新 LoRA 权重发布后可单独更新 `data/heiyao_verified_weights.json`。记录官网资源 ID、真实权重版本、官网标题、文件名、字节数和 SHA-256。为不同权重版本保留各自的官网资源 ID 和登记，有助于识别旧版工作流。节点检查新版时会读取仓库的校验登记和官网当前发布目录。
+新 LoRA 在官网详情登记权重版本、文件名、字节数和 SHA-256，每个权重版本使用独立的官网资源 ID。节点随包携带 `data/heiyao_verified_weights.json`，用于识别缺少官网登记的旧资源及工作流。
 
 需要在线分发的功能更新通过本地验证后，递增 `pyproject.toml` 的版本号并提交到 `main`。在 GitHub Actions 运行 `Publish to Comfy Registry` 发布相同版本。该工作流使用仓库的 `REGISTRY_ACCESS_TOKEN` Secret。Registry 版本激活后，在 Manager 检查更新、安装并重启验证。 [Comfy Registry 发布指南](https://docs.comfy.org/registry/publishing)

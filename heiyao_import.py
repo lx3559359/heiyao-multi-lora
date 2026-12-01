@@ -8,7 +8,6 @@ from pathlib import Path
 import re
 from secrets import token_urlsafe
 from tempfile import NamedTemporaryFile
-from time import monotonic
 from urllib.parse import urlencode, urlsplit
 from uuid import uuid4
 from weakref import WeakValueDictionary
@@ -18,12 +17,10 @@ from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar
 
 SITE = "https://openheiyao.top"
 CATALOG = "/v2/curated-resources"
-WEIGHT_INDEX_URL = "https://raw.githubusercontent.com/lx3559359/heiyao-multi-lora/main/data/heiyao_verified_weights.json"
 UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 VERSION = r"(?<![A-Za-z0-9])v\d{1,5}(?!\d)"
 CHUNK_SIZE = 1024 * 1024
 MAX_DOWNLOADS = 2
-INDEX_REFRESH_INTERVAL = 60
 WEIGHT_NAME = re.compile(r'[^\\/:*?"<>|\x00-\x1f]+\.safetensors', re.I)
 TOKEN = re.compile(r"[A-Za-z0-9._~-]{1,4096}")
 SEARCH_ALIASES = {"黑曜古风真人": "黑曜真人古风", "古风真人": "真人古风"}
@@ -197,15 +194,12 @@ def website_token(body, expiry_key):
 
 
 class Site:
-    def __init__(self, root, data_dir, *, index_path=None, local_loras=None, index_url=None):
+    def __init__(self, root, data_dir, *, index_path=None, local_loras=None):
         self.root = root.resolve()
         self.local_loras = local_loras
-        self.index_url = index_url
         self.data_dir = data_dir
         index = index_path if index_path is not None else data_dir / "heiyao_verified_weights.json"
-        self.bundled_index = json.loads(index.read_text(encoding="utf-8"))
-        self.index = self.bundled_index
-        self.index_refreshed_at = None
+        self.index = json.loads(index.read_text(encoding="utf-8"))
         self.visitor = None
         self.refresh = None
         self.accounts = {}
@@ -229,40 +223,6 @@ class Site:
     async def close(self, _app=None):
         if self._session is not None:
             await self._session.close()
-
-    async def refresh_index(self):
-        if self.index_url is None:
-            return False
-        updated = self.index_refreshed_at
-        if updated is not None and monotonic() - updated < INDEX_REFRESH_INTERVAL:
-            return True
-        try:
-            async with ClientSession(timeout=ClientTimeout(total=8)) as session:
-                async with session.get(self.index_url, allow_redirects=False) as response:
-                    if response.status != 200:
-                        return False
-                    payload = bytearray()
-                    async for part in response.content.iter_chunked(65536):
-                        payload.extend(part)
-                        if len(payload) > 2 * 1024 * 1024:
-                            return False
-            records = json.loads(payload)
-        except (ClientError, asyncio.TimeoutError, UnicodeError, ValueError):
-            return False
-        if not isinstance(records, dict) or not records:
-            return False
-        for resource_id, row in records.items():
-            if (not re.fullmatch(UUID, resource_id) or not isinstance(row, dict)
-                    or not isinstance(row.get("version"), str)
-                    or (row["version"] != "官网发布版" and not re.fullmatch(r"v\d{1,5}", row["version"]))
-                    or not isinstance(row.get("name"), str) or not WEIGHT_NAME.fullmatch(row["name"])
-                    or type(row.get("bytes")) is not int or row["bytes"] <= 0
-                    or not isinstance(row.get("sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", row["sha256"])
-                    or any(not isinstance(row.get(field, ""), str) for field in ("title", "catalog_title"))):
-                return False
-        self.index = self.bundled_index | records
-        self.index_refreshed_at = monotonic()
-        return True
 
     async def json(self, path, token=None, payload=None, *, post=False):
         headers = {"Accept": "application/json"}
@@ -442,7 +402,7 @@ class Site:
 
     async def compare_library(self):
         async with self.compare_lock:
-            items, _ = await asyncio.gather(self.search(""), self.refresh_index())
+            items = await self.search("")
             pins = await self.catalog_weights(items)
             return await asyncio.to_thread(self.compare_weights, items, pins)
 
@@ -486,8 +446,6 @@ class Site:
         record = website_weight_pin(title, summary)
         if record is None:
             record = self.index.get(resource_id)
-            if (not record or not self.title_matches(record, title)) and await self.refresh_index():
-                record = self.index.get(resource_id)
             if not record:
                 raise HeiyaoError("官网还未发布可校验的权重登记", 409)
             if not self.title_matches(record, title):

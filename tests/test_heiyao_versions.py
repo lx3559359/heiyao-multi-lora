@@ -22,13 +22,9 @@ class FixtureSite:
     def __init__(self):
         self.index = {OLD: record(b"first model", "v001", "某剧 · 角色甲 | Krea 2 LoRA v001"),
                       NEW: record(b"new model", "v002", "某剧 | 角色甲 | Krea 2 角色 LoRA v002")}
-        self.bundled_index = dict(self.index)
         self.items = [{"id": OLD, "title": "某剧 · 角色甲 | Krea 2 LoRA v001 | 示例图修订 v009"},
                       {"id": NEW, "title": "某剧 | 角色甲 | Krea 2 角色 LoRA v002"},
                       {"id": OTHER, "title": "某剧 | 角色甲 | FLUX LoRA v008"}]
-
-    async def refresh_index(self):
-        return True
 
     async def search(self, query):
         return self.items
@@ -59,7 +55,6 @@ class SlotVersionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_online_version_without_verified_weight_can_be_displayed_but_not_downloaded(self):
         del self.site.index[NEW]
-        del self.site.bundled_index[NEW]
         result = await inspect_slot(self.site, self.weight.name, self.weight)
         self.assertEqual(result["latest"]["version"], "v002")
         self.assertEqual(result["state"], "unverified")

@@ -24,10 +24,10 @@ async def inspect_slot(site, name, path):
     result = {"current": current, "latest": None, "state": "missing" if path is None else "unknown"}
     if path is None:
         return result
-    items, result["index_online"] = await asyncio.gather(site.search(""), site.refresh_index())
+    items = await site.search("")
     available_pins = await site.catalog_weights(items)
     size = path.stat().st_size
-    records = list(available_pins.items()) + list(site.index.items()) + list(site.bundled_index.items())
+    records = list(available_pins.items()) + list(site.index.items())
     candidates = [(resource_id, row) for resource_id, row in records if row["bytes"] == size]
     if not candidates:
         return result

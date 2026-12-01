@@ -5,6 +5,7 @@ import json
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -104,7 +105,10 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
                 raise HeiyaoError("Test resource has no public weight information", 404)
 
             site.read = read
-            result = await site.compare_library()
+            # Older releases used this separate endpoint for the legacy index.
+            site.index_url = "https://example.invalid/legacy-index.json"
+            with patch("heiyao_import.ClientSession", side_effect=AssertionError("unexpected legacy index request")):
+                result = await site.compare_library()
             self.assertEqual((result["local_count"], result["website_count"], result["matched_count"]), (2, 3, 1))
             self.assertEqual([entry["id"] for entry in result["missing"]], [STYLE])
             self.assertEqual([entry["id"] for entry in result["unverified"]], [no_pin])
