@@ -7,7 +7,7 @@
 在 ComfyUI Manager 搜索 `heiyao-multi-lora`，安装后重启 ComfyUI。然后在画布添加「个人多 LoRA 加载器」。通过「新增 LoRA」和每行右侧的删除按钮按需调整槽位。勾选「带词」后，节点在场景词前插入该槽位选用的触发词。
 
 - 「简短」为默认档，角色 LoRA 带入角色识别词和画风。
-- 「头部」带入官网或本地预设的完整头部特征。没有头部预设的权重沿用简短档。
+- 「头部」带入官网或本地预设的完整头部特征。缺少头部预设时，沿用该槽位生效的简短档，包括保存在工作流里的自定义词。正向提示词预览会列出发生回退的槽位。
 - 「触发词」编辑当前档，可以仅保存到工作流，或保存为此 LoRA 的本机默认值。既有工作流里的自定义触发词保留在简短档。
 
 将 `model` 输出接到采样器，将 `positive_prompt` 接到 `CLIPTextEncode` 的 `text` 输入。需要对 CLIP 应用 LoRA 时，把上游 CLIP 接入加载器，使用加载器的 `clip` 输出编码。节点类型 `PersonalLoRALoader` 支持既有工作流。
@@ -24,9 +24,23 @@
 
 「官网导入」、槽位「新版」和「官网比对」会逐个显示权重下载进度及校验状态。
 
+## SD 1.5 固定种子对比示例
+
+将 [三组对比工作流](examples/sd15-lora-ab.json) 拖入已安装本节点的 ComfyUI。按下表放好模型并刷新模型列表。
+
+| 用途 | 本地文件 | 来源 |
+| --- | --- | --- |
+| SD 1.5 底模 | `models/checkpoints/v1-5-pruned-emaonly-fp16.safetensors` | [Comfy Org](https://huggingface.co/Comfy-Org/stable-diffusion-1.5/blob/main/v1-5-pruned-emaonly-fp16.safetensors) |
+| 狗狗角色 | `models/loras/dog_20230627135046-000018.safetensors` | [作者原页](https://civitai.com/models/99586?modelVersionId=106575) · [同一权重文件](https://huggingface.co/ArrayCats/LoRA-1.5/resolve/main/D-%E8%99%9A%E6%8B%9F%E8%A7%92%E8%89%B2/%E5%8A%A8%E7%89%A9/dog_20230627135046-000018.safetensors) |
+| 水彩风格 | `models/loras/fladdict-watercolor-sd-1-5.safetensors` | [Fladdict](https://huggingface.co/fladdict/watercolor/blob/main/fladdict-watercolor-sd-1-5.safetensors) |
+
+运行一次会生成 A 底模、B 角色、C 角色叠加水彩三张图，保存到 ComfyUI 输出目录中的 `heiyao-lora-ab` 文件夹。三组使用相同的底模、种子 `274829741`、512 × 512 画布、场景、负向提示词和采样参数。B 启用角色 LoRA，强度为 `0.8`。C 在 B 的基础上启用水彩 LoRA，强度为 `0.65`，对应触发词随槽位启用。修改场景时，把相同的新场景词填入三组。
+
 ## 更新与数据
 
 自定义触发词和官网设备身份写在 ComfyUI 用户目录下的 `__personal_lora` 中，独立于节点包目录。旧版配置仍在原插件目录时，新版首次加载会迁移现有文件。已在用户目录保存的值优先。
+
+首次升级时，旧头部预设会复制到 `head_presets.json`。旧版自动复制的简短词以内容识别，同名且与简短默认值完全一致的非空记录会恢复为回退。其他头部词以及明确留空的记录会保留。若需要让头部档使用一份相同但独立的文本，可在头部档重新保存。旧文件 `head_triggers.json` 可用于核对原始内容。
 
 在 Manager 中对 `heiyao-multi-lora` 检查更新，安装所需版本后重启 ComfyUI。
 

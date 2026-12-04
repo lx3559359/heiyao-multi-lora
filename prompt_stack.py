@@ -38,9 +38,12 @@ class Slot:
     def active(self):
         return bool(self.name and self.enabled and self.strength != 0)
 
+    def uses_short_fallback(self, head_defaults):
+        return self.prompt_mode == "head" and self.name not in self.head_overrides and self.name not in head_defaults
+
     def trigger(self, defaults, head_defaults):
-        if self.prompt_mode == "head":
-            return self.head_overrides.get(self.name, head_defaults.get(self.name, defaults.get(self.name, "")))
+        if self.prompt_mode == "head" and not self.uses_short_fallback(head_defaults):
+            return self.head_overrides.get(self.name, head_defaults.get(self.name, ""))
         return self.overrides.get(self.name, defaults.get(self.name, ""))
 
 
@@ -89,6 +92,11 @@ def compose(slots, scene, defaults, head_defaults=None):
     return "\n\n".join(sections)
 
 
+def head_fallback_slots(slots, head_defaults):
+    return [index for index, slot in enumerate(slots, 1)
+            if slot.active and slot.inject and slot.uses_short_fallback(head_defaults)]
+
+
 class Library:
     def __init__(self, path, examples):
         self.path = Path(path)
@@ -126,19 +134,34 @@ class Library:
         with self.lock:
             records = self._read_user()
             records[key] = prompt
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent,
-                                    prefix="lora-triggers-", suffix=".tmp", delete=False) as stream:
-                pending = Path(stream.name)
-                try:
-                    json.dump(records, stream, ensure_ascii=False, indent=2)
-                    stream.write("\n")
-                except BaseException:
-                    stream.close()
-                    pending.unlink(missing_ok=True)
-                    raise
-            try:
-                pending.replace(self.path)
-            finally:
-                pending.unlink(missing_ok=True)
+            self._write_user(records)
             return self.examples | records
+
+    def _write_user(self, records, *, only_if_missing=False):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent,
+                                prefix="lora-triggers-", suffix=".tmp", delete=False) as stream:
+            pending = Path(stream.name)
+            try:
+                json.dump(records, stream, ensure_ascii=False, indent=2)
+                stream.write("\n")
+            except BaseException:
+                stream.close()
+                pending.unlink(missing_ok=True)
+                raise
+        try:
+            if not only_if_missing or not self.path.exists():
+                pending.replace(self.path)
+        finally:
+            pending.unlink(missing_ok=True)
+
+
+def prepare_head_library(state, examples, short_library):
+    library = Library(state / "head_presets.json", examples)
+    legacy = Library(state / "head_triggers.json", {})
+    if legacy.path.is_file() and not library.path.exists():
+        # The old importer saved a copy of the short default when no head text existed.
+        short = short_library.read()
+        records = {name: text for name, text in legacy.read().items() if text == "" or text != short.get(name)}
+        library._write_user(records, only_if_missing=True)
+    return library

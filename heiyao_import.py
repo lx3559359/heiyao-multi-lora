@@ -98,7 +98,7 @@ def website_prompt(summary):
 
 
 def website_head_prompt(summary):
-    return section_prompt(summary, HEAD_SECTION) or website_prompt(summary)
+    return section_prompt(summary, HEAD_SECTION)
 
 
 def website_weight_pin(title, summary):

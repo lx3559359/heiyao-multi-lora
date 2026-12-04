@@ -9,9 +9,10 @@ import comfy.utils
 import folder_paths
 from server import PromptServer
 
+from .heiyao_import import fingerprint as weight_file_fingerprint
 from .heiyao_routes import register_website_routes
 from .runtime_storage import lora_catalog, lora_root, prepare_state, resolve_lora
-from .prompt_stack import Library, compose, decode_slots, lora_key, text_field
+from .prompt_stack import Library, compose, decode_slots, head_fallback_slots, lora_key, prepare_head_library, text_field
 
 
 PACKAGE = Path(__file__).resolve().parent
@@ -21,7 +22,7 @@ with (PACKAGE / "data" / "heads.json").open(encoding="utf-8") as source:
     HEAD_EXAMPLES = json.load(source)
 STATE = prepare_state(PACKAGE, folder_paths)
 LIBRARY = Library(STATE / "triggers.json", EXAMPLES)
-HEAD_LIBRARY = Library(STATE / "head_triggers.json", HEAD_EXAMPLES)
+HEAD_LIBRARY = prepare_head_library(STATE, HEAD_EXAMPLES, LIBRARY)
 NODE_ID = "PersonalLoRALoader"
 LORA_ROOT = lora_root(folder_paths)
 LORA_EXTENSIONS = folder_paths.supported_pt_extensions
@@ -52,8 +53,20 @@ class PersonalLoRALoader:
     DESCRIPTION = "按槽位加载 LoRA，并把选中的简短或头部特征触发提示词加到场景文字前面。"
 
     @classmethod
-    def IS_CHANGED(cls, **_):
-        return json.dumps((LIBRARY.read(), HEAD_LIBRARY.read()), sort_keys=True, ensure_ascii=False)
+    def IS_CHANGED(cls, slots=None, **_):
+        if slots is None:
+            # ComfyUI exposes only constant inputs during this cache check.
+            return float("nan")
+        weights = {}
+        for row in decode_slots(slots):
+            if not row.active or row.name in weights:
+                continue
+            path = resolve_lora(LORA_ROOT, row.name, LORA_EXTENSIONS)
+            try:
+                weights[row.name] = weight_file_fingerprint(path.stat()) if path is not None else None
+            except OSError:
+                weights[row.name] = None
+        return json.dumps((weights, LIBRARY.read(), HEAD_LIBRARY.read()), sort_keys=True, ensure_ascii=False)
 
     def apply(self, model, scene_prompt, slots, clip=None):
         rows = decode_slots(slots)
@@ -74,8 +87,10 @@ class PersonalLoRALoader:
                 loaded_path = path
             clip_strength = row.strength if clip is not None else 0.0
             model, clip = comfy.sd.load_lora_for_models(model, clip, weights, row.strength, clip_strength, **options)
-        text = compose(rows, scene_prompt, LIBRARY.read(), HEAD_LIBRARY.read())
-        return {"ui": {"positive_prompt": [text]}, "result": (model, clip, text)}
+        heads = HEAD_LIBRARY.read()
+        text = compose(rows, scene_prompt, LIBRARY.read(), heads)
+        return {"ui": {"positive_prompt": [text], "head_fallback_slots": head_fallback_slots(rows, heads)},
+                "result": (model, clip, text)}
 
 
 routes = PromptServer.instance.routes
@@ -119,7 +134,9 @@ async def preview(request):
         scene = text_field(body["scene"])
     except (KeyError, TypeError, ValueError) as error:
         raise web.HTTPBadRequest(text=str(error)) from error
-    return web.json_response({"positive_prompt": compose(rows, scene, LIBRARY.read(), HEAD_LIBRARY.read())})
+    heads = HEAD_LIBRARY.read()
+    return web.json_response({"positive_prompt": compose(rows, scene, LIBRARY.read(), heads),
+                              "head_fallback_slots": head_fallback_slots(rows, heads)})
 
 
 NODE_CLASS_MAPPINGS = {NODE_ID: PersonalLoRALoader}

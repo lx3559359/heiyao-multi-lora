@@ -79,7 +79,8 @@ async function editTrigger(row, refresh, changed) {
     form.method = "dialog";
     const heading = element("strong", "", label + " · " + name);
     const field = element("textarea", label);
-    field.value = overrides[name] ?? (head ? heads[name] : undefined) ?? defaults[name] ?? "";
+    const short = row.overrides[name] ?? defaults[name] ?? "";
+    field.value = head ? row.head_overrides[name] ?? heads[name] ?? short : short;
     const buttons = element("nav");
     const message = element("output");
     const file = element("input", "选择 TXT");
@@ -141,6 +142,7 @@ function addSlots(node, name, inputData) {
     const initial = advertised && advertised !== "[]" ? advertised : "[{}, {}]";
     let rows = parseRows(initial);
     let catalog = { loras: [], defaults: {} };
+    let catalogLoaded = false;
     let timer;
     let previewVersion = 0;
     let disposed = false;
@@ -176,10 +178,17 @@ function addSlots(node, name, inputData) {
     message.setAttribute("aria-live", "polite");
     const details = element("details");
     const preview = element("pre", "拼接后的正向提示词");
-    details.append(element("summary", "", "正向提示词预览"), preview);
+    const fallbackNote = element("output");
+    fallbackNote.hidden = true;
+    details.append(element("summary", "", "正向提示词预览"), preview, fallbackNote);
     panel.append(toolbar, cards, message, details);
 
     const sceneWidget = () => node.widgets?.find((widget) => widget.name === "scene_prompt");
+
+    function showFallback(slots = []) {
+        fallbackNote.hidden = !slots.length;
+        fallbackNote.textContent = slots.length ? "缺少头部触发词，沿用简短档的槽位：" + [...new Set(slots)].join("、") : "";
+    }
 
     const updatePreview = () => {
         clearTimeout(timer);
@@ -196,8 +205,12 @@ function addSlots(node, name, inputData) {
                 preview.textContent = linked
                     ? (result.positive_prompt + "\n\n场景来自连线，运行后可查看最终文本。").trim()
                     : result.positive_prompt || "暂无正向提示词";
+                showFallback(result.head_fallback_slots);
             } catch (error) {
-                if (version === previewVersion) preview.textContent = error.message;
+                if (version === previewVersion) {
+                    preview.textContent = error.message;
+                    showFallback();
+                }
             }
         }, 120);
     };
@@ -238,7 +251,9 @@ function addSlots(node, name, inputData) {
         if (row.name) select.title = row.name;
         select.append(new Option("选择 LoRA", ""));
         if (row.name && !catalog.loras.includes(row.name)) {
-            select.append(new Option(row.name, row.name));
+            const title = catalogLoaded ? "本地缺失 · " + row.name : row.name;
+            select.title = title;
+            select.append(new Option(title, row.name));
         }
         select.append(...catalog.loras.map((file) => new Option(file, file)));
         select.value = row.name;
@@ -351,6 +366,7 @@ function addSlots(node, name, inputData) {
 
     async function refreshCatalog() {
         catalog = await request("catalog");
+        catalogLoaded = true;
         if (!disposed) {
             renderCards();
             message.textContent = "";
@@ -406,6 +422,7 @@ function addSlots(node, name, inputData) {
             clearTimeout(timer);
             ++previewVersion;
             preview.textContent = message.positive_prompt[0] || "暂无正向提示词";
+            showFallback(message.head_fallback_slots);
         }
     };
     const removed = node.onRemoved;
