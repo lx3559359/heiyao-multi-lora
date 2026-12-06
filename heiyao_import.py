@@ -7,11 +7,12 @@ import json
 from pathlib import Path
 import re
 from secrets import token_urlsafe
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar
+from yarl import URL
 
 if __package__:
     from .transfer_storage import commit_weight, stream_start, verified, write_receipts
@@ -37,6 +38,8 @@ BASE_MODELS = (
 )
 CHUNK_SIZE = 1024 * 1024
 MAX_DOWNLOADS = 2
+DELIVERY_HEADER = "X-Heiyao-Weight-Delivery"
+CDN_HOST = re.compile(r"cdn-lfs(?:-[a-z0-9-]+)?\.modelscope\.cn")
 WEIGHT_NAME = re.compile(r'[^\\/:*?"<>|\x00-\x1f]+\.safetensors', re.I)
 TOKEN = re.compile(r"[A-Za-z0-9._~-]{1,4096}")
 SEARCH_ALIASES = {"黑曜古风真人": "黑曜真人古风", "古风真人": "真人古风"}
@@ -150,6 +153,23 @@ def safe_ticket(resource_id, file_id, path):
     if not isinstance(path, str) or not re.fullmatch(re.escape(prefix) + r"\d{1,12}\.[A-Za-z0-9_-]{43}", path):
         raise HeiyaoError("官网返回的下载授权无效", 502)
     return path
+
+
+def signed_cdn_location(value):
+    if not isinstance(value, str) or len(value) > 8192 or any(ord(char) <= 32 for char in value):
+        return None
+    try:
+        url = urlsplit(value)
+        if (url.scheme != "https" or not CDN_HOST.fullmatch(url.hostname or "")
+                or url.port not in (None, 443) or url.username is not None or url.fragment
+                or not url.path.startswith("/")):
+            return None
+        signatures = parse_qs(url.query, max_num_fields=24).get("auth_key", [])
+    except ValueError:
+        return None
+    if len(signatures) != 1 or not signatures[0]:
+        return None
+    return URL(value, encoded=True)
 
 
 @dataclass(frozen=True)
@@ -708,38 +728,61 @@ class Site:
             raise HeiyaoError("下载位置已出现同名权重，可重试以重新核对文件", 409) from error
         partial.unlink(missing_ok=True)
 
-    async def download(self, path, resource, partial, *, progress=None, force_full=False):
+    async def download(self, path, resource, partial, *, progress=None, force_full=False, prefer_cdn=True):
         offset = partial.stat().st_size if partial.exists() else 0
         headers = {"Accept-Encoding": "identity"}
         if offset and not force_full:
             headers["Range"] = f"bytes={offset}-"
+        website_headers = {**headers, DELIVERY_HEADER: "signed-cdn"} if prefer_cdn else headers
         try:
-            async with self.http().get(SITE + path, headers=headers, allow_redirects=False,
+            async with self.http().get(SITE + path, headers=website_headers, allow_redirects=False,
                                        timeout=ClientTimeout(total=3600, sock_read=75)) as response:
                 if response.status == 416 and offset and not force_full:
                     response.release()
-                    return await self.download(path, resource, partial, progress=progress, force_full=True)
+                    return await self.download(path, resource, partial, progress=progress, force_full=True,
+                                               prefer_cdn=prefer_cdn)
                 if response.status in (401, 403, 410):
                     raise HeiyaoError("原官网授权已失效，已保留已下载部分。允许重新申请后可续传",
                                       409, "NEW_TICKET_REQUIRED")
                 if response.status in (408, 429, 500, 502, 503, 504):
                     raise HeiyaoError(f"官网下载暂时不可用（HTTP {response.status}），可重试续传",
                                       502, "DOWNLOAD_INTERRUPTED")
-                try:
-                    length, end = stream_start(response.status, response.headers, resource.size, offset)
-                except ValueError as error:
-                    raise HeiyaoError(str(error), 502, "DOWNLOAD_RESPONSE_ERROR") from error
-                if progress is not None:
-                    progress("resume" if length else "restart" if offset else "file", length, resource.size)
-                with partial.open("ab" if length else "wb") as file:
-                    async for chunk in response.content.iter_chunked(CHUNK_SIZE):
-                        if length + len(chunk) > end:
-                            raise HeiyaoError("官网下载数据超过登记的字节范围，可重试", 502, "DOWNLOAD_RESPONSE_ERROR")
-                        file.write(chunk)
-                        length += len(chunk)
-                        if progress is not None:
-                            progress("file", length, resource.size)
-                if length != resource.size:
-                    raise HeiyaoError("权重尚未接收完整，已保留进度，可重试续传", 502, "DOWNLOAD_INTERRUPTED")
+                if response.status != 307 or not prefer_cdn:
+                    await self.write_download(response, resource, partial, offset, progress)
+                    return
+                locations = response.headers.getall("Location", ())
+                location = signed_cdn_location(locations[0]) if len(locations) == 1 else None
         except (ClientError, asyncio.TimeoutError) as error:
             raise HeiyaoError("下载连接中断，已保留进度，可重试续传", 502, "DOWNLOAD_INTERRUPTED") from error
+
+        if location is not None:
+            try:
+                async with self.http().get(location, headers=headers, allow_redirects=False,
+                                           timeout=ClientTimeout(total=3600, connect=8, sock_read=35)) as response:
+                    expected_status = 206 if "Range" in headers else 200
+                    if response.status == expected_status:
+                        await self.write_download(response, resource, partial, offset, progress)
+                        return
+            except (ClientError, asyncio.TimeoutError, HeiyaoError):
+                pass  # The same website ticket can continue from the last valid byte range.
+        return await self.download(path, resource, partial, progress=progress, force_full=force_full,
+                                   prefer_cdn=False)
+
+    @staticmethod
+    async def write_download(response, resource, partial, offset, progress):
+        try:
+            length, end = stream_start(response.status, response.headers, resource.size, offset)
+        except ValueError as error:
+            raise HeiyaoError(str(error), 502, "DOWNLOAD_RESPONSE_ERROR") from error
+        if progress is not None:
+            progress("resume" if length else "restart" if offset else "file", length, resource.size)
+        with partial.open("ab" if length else "wb") as file:
+            async for chunk in response.content.iter_chunked(CHUNK_SIZE):
+                if length + len(chunk) > end:
+                    raise HeiyaoError("官网下载数据超过登记的字节范围，可重试", 502, "DOWNLOAD_RESPONSE_ERROR")
+                file.write(chunk)
+                length += len(chunk)
+                if progress is not None:
+                    progress("file", length, resource.size)
+        if length != resource.size:
+            raise HeiyaoError("权重尚未接收完整，已保留进度，可重试续传", 502, "DOWNLOAD_INTERRUPTED")

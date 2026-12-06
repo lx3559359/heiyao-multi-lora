@@ -11,7 +11,7 @@ from unittest.mock import patch
 from aiohttp import web
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from heiyao_import import HeiyaoError, Site
+from heiyao_import import HeiyaoError, Site, signed_cdn_location
 
 RESOURCE = "7fd546ab-1c65-4772-a56b-511a5c33f908"
 SECOND_RESOURCE = "7fd546ab-1c65-4772-a56b-511a5c33f909"
@@ -47,6 +47,9 @@ class WebsiteTransferTests(unittest.IsolatedAsyncioTestCase):
         self.ticket_error = "SITE_BUSY"
         self.download_requests = 0
         self.range_headers = []
+        self.download_redirect = None
+        self.cdn_ranges = []
+        self.cdn_unavailable = False
         self.disconnect_first = False
         self.resume_after_disconnect = False
         self.bundle_requests = 0
@@ -90,6 +93,8 @@ class WebsiteTransferTests(unittest.IsolatedAsyncioTestCase):
             self.range_headers.append(request.headers.get("Range"))
             self.assertNotIn("Authorization", request.headers)
             self.transfer_connections.append(request.transport)
+            if self.download_redirect and request.headers.get("X-Heiyao-Weight-Delivery") == "signed-cdn":
+                return web.Response(status=307, headers={"Location": self.download_redirect})
             if request.match_info["id"] == SECOND_RESOURCE:
                 return web.Response(body=b"second")
             if self.disconnect_first and self.download_requests == 1:
@@ -116,6 +121,20 @@ class WebsiteTransferTests(unittest.IsolatedAsyncioTestCase):
                     await stream.write(CHECKPOINT[5:])
                 return stream
             return web.Response(body=self.download_body, status=self.download_status, headers=self.download_headers)
+
+
+        async def cdn(request):
+            self.assertNotIn("Authorization", request.headers)
+            self.assertNotIn("Cookie", request.headers)
+            self.assertNotIn("X-Heiyao-Weight-Delivery", request.headers)
+            self.cdn_ranges.append(request.headers.get("Range"))
+            if self.cdn_unavailable:
+                return web.Response(status=403)
+            if request.headers.get("Range") == "bytes=5-":
+                return web.Response(status=206, body=CHECKPOINT[5:], headers={
+                    "Content-Range": f"bytes 5-{len(CHECKPOINT) - 1}/{len(CHECKPOINT)}",
+                })
+            return web.Response(body=CHECKPOINT)
 
         async def files(request):
             self.assertEqual(request.headers.get("Authorization"), "Bearer visitor-token")
@@ -150,6 +169,7 @@ class WebsiteTransferTests(unittest.IsolatedAsyncioTestCase):
         app.router.add_post(BUNDLE + "/ticket", bundle_ticket)
         app.router.add_post("/v2/curated-resources/{id}/download-files/" + WEIGHT_ID + "/ticket", ticket)
         app.router.add_get("/v2/curated-resources/{id}/download-files/" + WEIGHT_ID + "/file", download)
+        app.router.add_get("/mock-signed-cdn", cdn)
         runner = web.AppRunner(app)
         await runner.setup()
         self.addAsyncCleanup(runner.cleanup)
@@ -157,6 +177,7 @@ class WebsiteTransferTests(unittest.IsolatedAsyncioTestCase):
         listener = web.TCPSite(runner, "127.0.0.1", port=0)
         await listener.start()
         origin = f"http://127.0.0.1:{runner.addresses[0][1]}"
+        self.test_cdn_url = origin + "/mock-signed-cdn"
         origin_patch = patch("heiyao_import.SITE", origin)
         origin_patch.start()
         self.addCleanup(origin_patch.stop)
@@ -167,6 +188,58 @@ class WebsiteTransferTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.transfer_connections), 2)
         self.assertIs(*self.transfer_connections)
         self.assertEqual(self.ticket_paths, [f"{API}/download-files/{WEIGHT_ID}/ticket"])
+
+
+    async def test_signed_cdn_resumes_with_range_and_does_not_forward_credentials(self):
+        self.download_redirect = "https://cdn-lfs-cn-1.modelscope.cn/weight?auth_key=test_signature"
+        partial = self.site.partial_path(hashlib.sha256(CHECKPOINT).hexdigest(), len(CHECKPOINT))
+        partial.parent.mkdir()
+        partial.write_bytes(CHECKPOINT[:5])
+        session = await self.site.login("test-account", "local-test-credential")
+        with patch("heiyao_import.signed_cdn_location", return_value=self.test_cdn_url):
+            name, _, _ = await self.site.get_weight(RESOURCE, session, allow_download=True)
+        self.assertEqual((self.root / name).read_bytes(), CHECKPOINT)
+        self.assertEqual(self.cdn_ranges, ["bytes=5-"])
+        self.assertEqual(self.range_headers, ["bytes=5-"])
+        self.assertEqual(self.ticket_requests, 1)
+
+    async def test_failed_cdn_resumes_through_official_site_without_another_ticket(self):
+        self.download_redirect = "https://cdn-lfs-cn-1.modelscope.cn/weight?auth_key=test_signature"
+        self.cdn_unavailable = True
+        partial = self.site.partial_path(hashlib.sha256(CHECKPOINT).hexdigest(), len(CHECKPOINT))
+        partial.parent.mkdir()
+        partial.write_bytes(CHECKPOINT[:5])
+        self.resume_after_disconnect = True
+        session = await self.site.login("test-account", "local-test-credential")
+        with patch("heiyao_import.signed_cdn_location", return_value=self.test_cdn_url):
+            name, _, _ = await self.site.get_weight(RESOURCE, session, allow_download=True)
+        self.assertEqual((self.root / name).read_bytes(), CHECKPOINT)
+        self.assertEqual(self.cdn_ranges, ["bytes=5-"])
+        self.assertEqual(self.range_headers, ["bytes=5-", "bytes=5-"])
+        self.assertEqual(self.ticket_requests, 1)
+
+    def test_signed_cdn_only_accepts_signed_https_modelscope_urls(self):
+        source = "https://cdn-lfs-cn-1.modelscope.cn/weight?auth_key=test_signature"
+        self.assertEqual(str(signed_cdn_location(source)), source)
+        for rejected in (
+            "http://cdn-lfs-cn-1.modelscope.cn/weight?auth_key=x",
+            "https://cdn-lfs-cn-1.modelscope.cn.evil.invalid/weight?auth_key=x",
+            "https://someone@cdn-lfs-cn-1.modelscope.cn/weight?auth_key=x",
+            "https://cdn-lfs-cn-1.modelscope.cn:8443/weight?auth_key=x",
+            "https://cdn-lfs-cn-1.modelscope.cn/weight?auth_key=x#fragment",
+            "https://cdn-lfs-cn-1.modelscope.cn/weight?auth_key=x&auth_key=y",
+            "https://cdn-lfs-cn-1.modelscope.cn/weight",
+        ):
+            with self.subTest(rejected=rejected):
+                self.assertIsNone(signed_cdn_location(rejected))
+
+    async def test_untrusted_redirect_is_not_followed(self):
+        self.download_redirect = self.test_cdn_url
+        session = await self.site.login("test-account", "local-test-credential")
+        name, _, _ = await self.site.get_weight(RESOURCE, session, allow_download=True)
+        self.assertEqual((self.root / name).read_bytes(), CHECKPOINT)
+        self.assertEqual(self.cdn_ranges, [])
+        self.assertEqual(self.download_requests, 2)
 
     async def test_standalone_download_can_find_current_weight_on_later_page(self):
         self.weight_on_second_page = True
