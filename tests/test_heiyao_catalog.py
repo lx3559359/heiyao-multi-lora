@@ -50,6 +50,33 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
     def test_style_without_fixed_trigger(self):
         self.assertEqual(website_prompt("Krea 2 风格 LoRA,无固定触发词。示例。"), "")
 
+    def test_cards_accept_only_signed_website_posters(self):
+        poster = "/v1/curated-resource-media/" + FIRST + "?variant=POSTER&sig=" + "A" * 43
+        card = {"id": FIRST, "title": "角色 LoRA v002", "images": [{"posterPath": poster}]}
+        self.assertEqual(Site.catalog_card(card)["poster"], "https://openheiyao.top" + poster)
+        self.assertEqual(Site.catalog_card(card)["version"], "v002")
+        self.assertIsNone(Site.catalog_card({**card, "posterPath": "//example.com/img.jpg"})["poster"])
+
+    async def test_catalog_labels_and_newest_versions_are_scoped_to_model_and_work(self):
+        site = Site.__new__(Site)
+        different_model = "33333333-3333-3333-3333-333333333333"
+        prefix = "Krea 2 RAW | 《仙逆》青霜 单角色 LoRA "
+
+        async def read(_):
+            return {"items": [
+                {"id": FIRST, "title": prefix + "v001", "tags": ["LoRA"]},
+                {"id": STYLE, "title": prefix + "v002", "tags": ["LoRA"]},
+                {"id": different_model, "title": "Anima | 《仙逆》青霜 单角色 LoRA v001", "tags": ["LoRA"]},
+            ]}
+
+        site.read = read
+        result = {card["id"]: card for card in await site.search("")}
+        self.assertEqual((result[FIRST]["work"], result[FIRST]["base"], result[FIRST]["kind"]),
+                         ("仙逆", "Krea 2", "单角色"))
+        self.assertFalse(result[FIRST]["latest"])
+        self.assertTrue(result[STYLE]["latest"])
+        self.assertTrue(result[different_model]["latest"])
+
     async def test_style_with_verified_title_and_weight_in_models_subdirectory(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd() / "temp") as directory:
             model = Path(directory) / "style.safetensors"
@@ -111,6 +138,7 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
                 result = await site.compare_library()
             self.assertEqual((result["local_count"], result["website_count"], result["matched_count"]), (2, 3, 1))
             self.assertEqual([entry["id"] for entry in result["missing"]], [STYLE])
+            self.assertEqual(result["matched"][0]["local_names"], [renamed.name])
             self.assertEqual([entry["id"] for entry in result["unverified"]], [no_pin])
             resource = Resource(FIRST, "角色 LoRA", "", "官网发布版", "role.safetensors", 7, entries[FIRST]["sha256"])
             self.assertEqual(site.local_weight(resource), renamed.name)

@@ -7,18 +7,34 @@ import json
 from pathlib import Path
 import re
 from secrets import token_urlsafe
-from tempfile import NamedTemporaryFile
 from urllib.parse import urlencode, urlsplit
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar
 
+if __package__:
+    from .transfer_storage import commit_weight, stream_start, verified, write_receipts
+else:
+    from transfer_storage import commit_weight, stream_start, verified, write_receipts
+
 
 SITE = "https://openheiyao.top"
 CATALOG = "/v2/curated-resources"
 UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+POSTER = re.compile(r"/v1/curated-resource-media/" + UUID + r"\?variant=POSTER&sig=[A-Za-z0-9_-]{43}")
 VERSION = r"(?<![A-Za-z0-9])v\d{1,5}(?!\d)"
+WORK_TITLE = re.compile(r"《([^》]{1,50})》")
+BASE_MODELS = (
+    (r"\bKrea\s*2(?:\s+(?:RAW|LARGE))?\b", "Krea 2"),
+    (r"\bAnima\b", "Anima"),
+    (r"\b(?:SDXL|SD\s*XL)\b", "SDXL"),
+    (r"\bFLUX(?:\s*[. -]?\s*[12])?\b", "FLUX"),
+    (r"\bZ[ -]?Image\b", "Z-Image"),
+    (r"\bQwen[ -]Image\b", "Qwen-Image"),
+    (r"\bLTX[ -]?2\b", "LTX-2"),
+    (r"\bSD\s*1\.5\b", "SD 1.5"),
+)
 CHUNK_SIZE = 1024 * 1024
 MAX_DOWNLOADS = 2
 WEIGHT_NAME = re.compile(r'[^\\/:*?"<>|\x00-\x1f]+\.safetensors', re.I)
@@ -140,7 +156,7 @@ def safe_ticket(resource_id, file_id, path):
 class Resource:
     id: str
     title: str
-    prompt: str
+    prompt: str | None
     version: str
     name: str
     size: int
@@ -148,10 +164,16 @@ class Resource:
     head_prompt: str = ""
 
     def destination(self, root, versioned=False):
-        folder = root / "黑曜官网" / self.id
-        if versioned:
-            folder /= f"{self.version}-{self.sha256[:12]}"
-        return folder / self.name
+        folder = root / "黑曜LoRa"
+        preferred = folder / self.name
+        if not preferred.exists():
+            return preferred
+        if preferred.resolve().is_relative_to(root) and verify_weight(preferred, self):
+            return preferred
+        return folder / self.alternate_name()
+
+    def alternate_name(self):
+        return f"{Path(self.name).stem}-{self.version}-{self.sha256[:12]}.safetensors"
 
     def weight_names(self):
         unsuffixed = re.sub(r"_" + re.escape(self.version) + r"(?=\.safetensors$)", "", self.name)
@@ -174,8 +196,10 @@ def fingerprint(stat):
 
 def matching_weight(root, resource):
     versioned, unversioned = resource.weight_names()
-    candidates = (root / versioned, root / unversioned, resource.destination(root),
-                  resource.destination(root, versioned=True))
+    legacy = root / "黑曜官网" / resource.id
+    candidates = (root / versioned, root / unversioned, root / "黑曜LoRa" / versioned,
+                  root / "黑曜LoRa" / resource.alternate_name(), legacy / versioned,
+                  legacy / f"{resource.version}-{resource.sha256[:12]}" / versioned)
     for path in dict.fromkeys(candidates):
         if path.resolve().is_relative_to(root) and verify_weight(path, resource):
             return path
@@ -203,8 +227,14 @@ class Site:
         self.visitor = None
         self.refresh = None
         self.accounts = {}
+        self.account_names = {}
         # A reserved key with no path means issuance was ambiguous or the file ticket stopped working.
-        self.download_tickets = {}
+        self.receipt_path = data_dir / "download_receipts.json"
+        try:
+            receipts = json.loads(self.receipt_path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            receipts = {}
+        self.download_tickets = receipts if isinstance(receipts, dict) else {}
         self.identity = None
         self._session = None
         self.visitor_lock = asyncio.Lock()
@@ -306,16 +336,16 @@ class Site:
         account = website_token(body, "expiresAt")
         self.accounts = {key: value for key, value in self.accounts.items()
                          if value[1] > datetime.now(timezone.utc)}
-        self.download_tickets = {key: value for key, value in self.download_tickets.items()
-                                 if key[0] in self.accounts}
+        self.account_names = {key: name for key, name in self.account_names.items() if key in self.accounts}
         handle = token_urlsafe(32)
         self.accounts[handle] = account
+        self.account_names[handle] = hashlib.sha256(username.encode()).hexdigest()
         return handle
 
     async def logout(self, handle):
         account = self.accounts.pop(handle, None) if isinstance(handle, str) else None
         if account:
-            self.download_tickets = {key: value for key, value in self.download_tickets.items() if key[0] != handle}
+            self.account_names.pop(handle, None)
             try:
                 await self.json("/v1/accounts/logout", account[0], post=True)
             except HeiyaoError:
@@ -330,11 +360,47 @@ class Site:
             if "://" in query or len(query) > 120 or any(ord(char) < 32 for char in query):
                 raise HeiyaoError("请填写角色名或黑曜官网 LoRA 详情链接")
             items = await self.search_pages(query)
-        results = {item["id"]: {"id": item["id"], "title": item["title"], "updatedAt": item.get("updatedAt")} for item in items
+        results = {item["id"]: self.catalog_card(item) for item in items
                    if isinstance(item, dict) and "LoRA" in item.get("tags", [])
                    and isinstance(item.get("id"), str) and re.fullmatch(UUID, item["id"])
                    and isinstance(item.get("title"), str)}
+        newest = {}
+        for card in results.values():
+            if card["version"]:
+                family = re.sub(VERSION, "", card["title"], count=1, flags=re.I)
+                family = re.sub(r"\s+", "", family).casefold()
+                rank = int(card["version"][1:])
+                newest[family] = max(rank, newest.get(family, 0))
+                card["family"] = family
+        for card in results.values():
+            family = card.pop("family", None)
+            card["latest"] = family is None or int(card["version"][1:]) == newest[family]
         return sorted(results.values(), key=lambda item: query.casefold() not in item["title"].casefold())
+
+    @staticmethod
+    def catalog_card(item):
+        title = item["title"]
+        version = re.search(VERSION, title, re.I)
+        images = item.get("images")
+        first_image = images[0] if isinstance(images, list) and images and isinstance(images[0], dict) else {}
+        poster = item.get("posterPath") or first_image.get("posterPath")
+        work = WORK_TITLE.search(title)
+        base = next((name for pattern, name in BASE_MODELS if re.search(pattern, title, re.I)), "未注明")
+        if re.search(r"多角色|角色联合|联合\s*LoRA|角色合集", title, re.I):
+            kind = "多角色"
+        elif "角色" in title:
+            kind = "单角色"
+        elif re.search(r"风格|光影|人像|身材|美化|曲线|二次元|插画", title):
+            kind = "风格与增强"
+        elif work:
+            kind = "单角色"
+        else:
+            kind = "其他 LoRA"
+        return {"id": item["id"], "title": title, "updatedAt": item.get("updatedAt"),
+                "publishedAt": item.get("publishedAt"), "work": work[1] if work else "未注明",
+                "base": base, "kind": kind,
+                "version": version[0].lower() if version else None,
+                "poster": SITE + poster if isinstance(poster, str) and POSTER.fullmatch(poster) else None}
 
     async def search_pages(self, query):
         params = {"tag": "LoRA", "limit": 50}
@@ -371,7 +437,7 @@ class Site:
         sizes = {record["bytes"] for _, record in verified}
         scanned = {}
         files = self.local_loras()
-        fingerprints = set()
+        fingerprints = {}
         for name, path in files.items():
             try:
                 stat = path.stat()
@@ -385,19 +451,23 @@ class Site:
                     with path.open("rb") as stream:
                         digest = hashlib.file_digest(stream, "sha256").hexdigest()
                 scanned[name] = (signature, digest)
-                fingerprints.add((stat.st_size, digest))
+                fingerprints.setdefault((stat.st_size, digest), []).append(name)
             except FileNotFoundError:
                 continue
         self.local_fingerprints = scanned
-        missing = [
-            {**item, "version": record["version"], "bytes": record["bytes"], "sha256": record["sha256"]}
-            for item, record in verified
-            if (record["bytes"], record["sha256"]) not in fingerprints
-        ]
+        missing, matched = [], []
+        for item, record in verified:
+            card = {**item, "version": record["version"], "bytes": record["bytes"], "sha256": record["sha256"]}
+            names = fingerprints.get((record["bytes"], record["sha256"]))
+            if names:
+                matched.append({**card, "local_names": names})
+            else:
+                card["partial_bytes"] = self.partial_bytes(record["sha256"], record["bytes"])
+                missing.append(card)
         return {
             "local_count": len(files), "website_count": len(items),
-            "matched_count": len(verified) - len(missing),
-            "missing": missing, "unverified": unverified,
+            "matched_count": len(matched),
+            "missing": missing, "matched": matched, "unverified": unverified,
         }
 
     async def compare_library(self):
@@ -450,7 +520,10 @@ class Site:
                 raise HeiyaoError("官网还未发布可校验的权重登记", 409)
             if not self.title_matches(record, title):
                 raise HeiyaoError("官网条目版本与已校验的权重登记不一致", 409)
-        prompt = website_prompt(summary)
+        try:
+            prompt = website_prompt(summary)
+        except HeiyaoError:
+            prompt = None
         name = record["name"]
         if not WEIGHT_NAME.fullmatch(name):
             raise HeiyaoError("权重文件名无效", 409)
@@ -459,7 +532,7 @@ class Site:
 
     def local_weight(self, resource):
         if self.local_loras is not None:
-            names = resource.weight_names()
+            names = (*resource.weight_names(), resource.alternate_name())
             scanned = getattr(self, "local_fingerprints", {})
             for name, path in self.local_loras().items():
                 same_name = name.rsplit("/", 1)[-1] in names
@@ -483,7 +556,8 @@ class Site:
         existing = await asyncio.to_thread(self.local_weight, resource)
         available = bool(existing or await self.standalone_weight_id(resource))
         return {"title": resource.title, "version": resource.version, "prompt": resource.prompt,
-                "head_prompt": resource.head_prompt, "bytes": resource.size, "local": bool(existing), "available": available}
+                "head_prompt": resource.head_prompt, "bytes": resource.size, "local": bool(existing), "available": available,
+                "partial_bytes": self.partial_bytes(resource.sha256, resource.size) if not existing else 0}
 
     def account(self, handle):
         account = self.accounts.get(handle) if isinstance(handle, str) else None
@@ -500,26 +574,36 @@ class Site:
                 raise HeiyaoError("官网登录已过期，请重新登录", 401, "LOGIN_REQUIRED") from error
             raise
 
-    async def ticket(self, key, resource, file_id):
-        if key not in self.download_tickets:
+    def save_tickets(self):
+        write_receipts(self.receipt_path, dict(list(self.download_tickets.items())[-512:]))
+
+    async def ticket(self, handle, resource, file_id, renew):
+        token = self.account(handle)
+        key = ":".join((self.account_names[handle], resource.id, resource.sha256, file_id))
+        async with self.ticket_lock:
+            if key in self.download_tickets:
+                cached = self.download_tickets[key]
+                if cached is not None:
+                    return key, safe_ticket(resource.id, file_id, cached)
+                if not renew:
+                    raise HeiyaoError("上次官网授权需重新申请。勾选允许重新申请，再点击重试", 409, "NEW_TICKET_REQUIRED")
             self.download_tickets[key] = None
+            self.save_tickets()
             try:
                 endpoint = f"{CATALOG}/{resource.id}/download-files/{file_id}/ticket"
-                async with self.ticket_lock:
-                    result = await self.json(endpoint, self.account(key[0]), post=True)
-                self.download_tickets[key] = safe_ticket(resource.id, file_id, result.get("downloadPath"))
+                result = await self.json(endpoint, token, post=True)
+                path = safe_ticket(resource.id, file_id, result.get("downloadPath"))
             except HeiyaoError as error:
                 if error.status < 500:
                     self.download_tickets.pop(key, None)
+                    self.save_tickets()
                     if error.status == 401:
                         raise HeiyaoError("官网登录已过期，请重新登录", 401, "LOGIN_REQUIRED") from error
                     raise
-                # A transport or server failure does not tell us whether the quota operation completed.
-        path = self.download_tickets[key]
-        if path is None:
-            raise HeiyaoError("上次下载授权未确认或已不可用，请核对官网额度后再申请新票据",
-                              409, "NEW_TICKET_REQUIRED")
-        return path
+                raise HeiyaoError("官网授权结果暂不明确。请核对额度，再选择是否重新申请", 409, "NEW_TICKET_REQUIRED") from error
+            self.download_tickets[key] = path
+            self.save_tickets()
+            return key, path
 
     async def standalone_weight_id(self, resource):
         endpoint = f"{CATALOG}/{resource.id}/download-files"
@@ -555,8 +639,8 @@ class Site:
 
     async def import_weight(self, resource_id, handle, *, allow_download=False, renew_ticket=False,
                             versioned=False, expected_sha=None, progress=None):
-        async with self.import_locks.setdefault(resource_id, asyncio.Lock()):
-            resource = await self.resource(resource_id)
+        resource = await self.resource(resource_id)
+        async with self.import_locks.setdefault((resource.sha256, resource.size), asyncio.Lock()):
             if expected_sha is not None and resource.sha256 != expected_sha:
                 raise HeiyaoError("官网权重登记已变化，请重新比对后下载", 409)
             existing = await asyncio.to_thread(self.local_weight, resource)
@@ -572,62 +656,85 @@ class Site:
                 file_id = await self.standalone_weight_id(resource)
                 if file_id is None:
                     raise HeiyaoError("官网暂无与此版本匹配的独立 LoRA 权重", 409, "STANDALONE_WEIGHT_UNAVAILABLE")
-                key = (handle, resource.id, resource.sha256, file_id)
-                await self.transfer(key, resource, destination, renew_ticket, file_id, progress=progress)
-            return destination.relative_to(self.root).as_posix(), resource, False
+                await self.transfer(handle, resource, destination, renew_ticket, file_id, progress=progress)
+            name = destination.relative_to(self.root).as_posix()
+            self.local_fingerprints[name] = (fingerprint(destination.stat()), resource.sha256)
+            return name, resource, False
 
-    async def transfer(self, key, resource, destination, renew_ticket, file_id, *, progress=None):
-        if renew_ticket and self.download_tickets.get(key) is None:
-            self.download_tickets.pop(key, None)
-        path = await self.ticket(key, resource, file_id)
-        try:
-            await self.download(path, resource, destination, progress=progress)
-        except HeiyaoError as error:
-            if error.code == "NEW_TICKET_REQUIRED":
-                self.download_tickets[key] = None
-            raise
-        self.download_tickets.pop(key, None)
+    def partial_path(self, sha256, size):
+        return self.data_dir / "download-parts" / f"{sha256}-{size}.part"
 
-    async def download(self, path, resource, destination, *, progress=None):
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        length = 0
-        digest = hashlib.sha256()
-        pending = None
+    def partial_bytes(self, sha256, size):
         try:
-            async with self.http().get(SITE + path, headers={"Accept-Encoding": "identity"}, allow_redirects=False,
-                                       timeout=ClientTimeout(total=900, sock_read=50)) as response:
+            return min(self.partial_path(sha256, size).stat().st_size, size)
+        except FileNotFoundError:
+            return 0
+
+    async def transfer(self, handle, resource, destination, renew_ticket, file_id, *, progress=None):
+        partial = self.partial_path(resource.sha256, resource.size)
+        if not partial.resolve().is_relative_to(self.data_dir.resolve()):
+            raise HeiyaoError("续传目录不在当前 ComfyUI 用户目录内", 409)
+        partial.parent.mkdir(parents=True, exist_ok=True)
+        if partial.exists() and partial.stat().st_size > resource.size:
+            partial.unlink()
+        if not partial.exists() or partial.stat().st_size != resource.size:
+            key, path = await self.ticket(handle, resource, file_id, renew_ticket)
+            for attempt in range(3):
+                try:
+                    await self.download(path, resource, partial, progress=progress)
+                    break
+                except HeiyaoError as error:
+                    if error.code == "NEW_TICKET_REQUIRED":
+                        self.download_tickets[key] = None
+                        self.save_tickets()
+                    if error.code != "DOWNLOAD_INTERRUPTED" or attempt == 2:
+                        raise
+                    if progress is not None:
+                        progress("retry", partial.stat().st_size if partial.exists() else 0, resource.size)
+                    await asyncio.sleep(0.7 * (attempt + 1))
+        if progress is not None:
+            progress("verify", resource.size, resource.size)
+        if not await asyncio.to_thread(verified, partial, resource.size, resource.sha256):
+            partial.unlink(missing_ok=True)
+            raise HeiyaoError("权重大小或 SHA-256 校验失败，已清除损坏片段，可重新下载", 409, "DOWNLOAD_CHECKSUM")
+        try:
+            await asyncio.to_thread(commit_weight, partial, destination)
+        except FileExistsError as error:
+            raise HeiyaoError("下载位置已出现同名权重，可重试以重新核对文件", 409) from error
+        partial.unlink(missing_ok=True)
+
+    async def download(self, path, resource, partial, *, progress=None, force_full=False):
+        offset = partial.stat().st_size if partial.exists() else 0
+        headers = {"Accept-Encoding": "identity"}
+        if offset and not force_full:
+            headers["Range"] = f"bytes={offset}-"
+        try:
+            async with self.http().get(SITE + path, headers=headers, allow_redirects=False,
+                                       timeout=ClientTimeout(total=3600, sock_read=75)) as response:
+                if response.status == 416 and offset and not force_full:
+                    response.release()
+                    return await self.download(path, resource, partial, progress=progress, force_full=True)
                 if response.status in (401, 403, 410):
-                    raise HeiyaoError("原官网下载票据已不可用，请核对额度后再申请新票据",
+                    raise HeiyaoError("原官网授权已失效，已保留已下载部分。允许重新申请后可续传",
                                       409, "NEW_TICKET_REQUIRED")
-                encoded = response.headers.get("Content-Encoding", "identity").lower() != "identity"
-                size = None if encoded else response.content_length
-                if response.status != 200:
-                    raise HeiyaoError(f"官网下载文件返回 HTTP {response.status}", 502, "DOWNLOAD_RESPONSE_ERROR")
-                if (response.content_type in ("application/zip", "application/x-zip-compressed",
-                                              "text/html", "application/json")
-                        or size is not None and size != resource.size):
-                    raise HeiyaoError("官网单文件响应与登记权重不符", 502, "DOWNLOAD_RESPONSE_ERROR")
+                if response.status in (408, 429, 500, 502, 503, 504):
+                    raise HeiyaoError(f"官网下载暂时不可用（HTTP {response.status}），可重试续传",
+                                      502, "DOWNLOAD_INTERRUPTED")
+                try:
+                    length, end = stream_start(response.status, response.headers, resource.size, offset)
+                except ValueError as error:
+                    raise HeiyaoError(str(error), 502, "DOWNLOAD_RESPONSE_ERROR") from error
                 if progress is not None:
-                    progress("file", 0, resource.size)
-                with NamedTemporaryFile(dir=destination.parent, suffix=".part", delete=False) as file:
-                    pending = Path(file.name)
-                    async for part in response.content.iter_chunked(CHUNK_SIZE):
-                        length += len(part)
-                        if length > resource.size:
-                            raise HeiyaoError("官网下载文件超过登记大小", 502, "DOWNLOAD_RESPONSE_ERROR")
-                        digest.update(part)
-                        file.write(part)
+                    progress("resume" if length else "restart" if offset else "file", length, resource.size)
+                with partial.open("ab" if length else "wb") as file:
+                    async for chunk in response.content.iter_chunked(CHUNK_SIZE):
+                        if length + len(chunk) > end:
+                            raise HeiyaoError("官网下载数据超过登记的字节范围，可重试", 502, "DOWNLOAD_RESPONSE_ERROR")
+                        file.write(chunk)
+                        length += len(chunk)
                         if progress is not None:
                             progress("file", length, resource.size)
-            if progress is not None:
-                progress("verify")
-            if length != resource.size or digest.hexdigest() != resource.sha256:
-                raise HeiyaoError("权重大小或 SHA-256 校验失败", 409)
-            if destination.exists():
-                raise HeiyaoError("导入位置已出现同名权重", 409)
-            pending.rename(destination)
+                if length != resource.size:
+                    raise HeiyaoError("权重尚未接收完整，已保留进度，可重试续传", 502, "DOWNLOAD_INTERRUPTED")
         except (ClientError, asyncio.TimeoutError) as error:
-            raise HeiyaoError("下载中断，请检查网络后重试", 502) from error
-        finally:
-            if pending:
-                pending.unlink(missing_ok=True)
+            raise HeiyaoError("下载连接中断，已保留进度，可重试续传", 502, "DOWNLOAD_INTERRUPTED") from error

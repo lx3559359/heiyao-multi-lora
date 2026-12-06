@@ -1,6 +1,8 @@
 """Loopback-only endpoints for importing from the Heiyao website."""
+import asyncio
 from functools import partial, wraps
 import ipaddress
+import logging
 import re
 from urllib.parse import urlsplit
 
@@ -25,13 +27,23 @@ def assert_loopback(request):
     raise HeiyaoError("请从本机 localhost 或 127.0.0.1 打开 ComfyUI 使用官网导入", 403)
 
 
-def register_website_routes(app, routes, package, state, library, head_library, root, extensions):
+def register_website_routes(app, routes, package, state, library, head_library, root, extensions, website_triggers):
     if root is None:
         return False
     site = Site(root, state, index_path=package / "data" / "heiyao_verified_weights.json",
                 local_loras=partial(lora_catalog, root, extensions))
     app.on_cleanup.append(site.close)
     transfers = {}
+    jobs = {}
+    tasks = set()
+    trigger_sync = asyncio.Lock()
+
+    async def stop_downloads(_app):
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    app.on_shutdown.append(stop_downloads)
 
     def guarded(handler):
         @wraps(handler)
@@ -89,13 +101,13 @@ def register_website_routes(app, routes, package, state, library, head_library, 
             raise HeiyaoError("下载进度暂不可用", 404)
         return state
 
-    async def import_model(data, versioned=False, expected_sha=None):
+    async def import_model(data, versioned=False, expected_sha=None, progress=None):
         resource_id = data.get("id")
         if not isinstance(resource_id, str):
             raise HeiyaoError("请选择官网 LoRA")
         allow_download = data.get("download") is True
-        transfer_id = data.get("progressId") if allow_download else None
-        report = None
+        transfer_id = data.get("progressId") if allow_download and progress is None else None
+        report = progress
         if transfer_id is not None:
             if not isinstance(transfer_id, str) or not re.fullmatch(UUID, transfer_id):
                 raise HeiyaoError("下载进度编号格式错误")
@@ -113,14 +125,16 @@ def register_website_routes(app, routes, package, state, library, head_library, 
                 versioned=versioned, expected_sha=expected_sha, progress=report,
             )
         finally:
-            if report is not None:
+            if transfer_id is not None:
                 transfers.pop(transfer_id, None)
-        if resolve_lora(root, name, extensions) is None:
+        path = resolve_lora(root, name, extensions)
+        if path is None:
             raise HeiyaoError("ComfyUI 还未登记该权重路径", 409)
-        if resource.prompt:
-            library.remember_import(name, resource.prompt)
-        if resource.head_prompt:
-            head_library.remember_import(name, resource.head_prompt)
+        # Matching the existing or newly downloaded weight was part of import_weight.
+        signature = website_triggers.signature(name)
+        entry = website_triggers.record(name, resource, signature)
+        if entry is not None:
+            website_triggers.save({name: entry})
         return {"name": name, "prompt": resource.prompt, "head_prompt": resource.head_prompt, "reused": reused}
 
     @routes.post("/personal-lora/site/import")
@@ -133,14 +147,25 @@ def register_website_routes(app, routes, package, state, library, head_library, 
     async def check_library(request):
         return await site.compare_library()
 
+    @routes.post("/personal-lora/site/triggers/sync")
+    @guarded
+    async def sync_triggers(request):
+        await body(request)
+        if trigger_sync.locked():
+            raise HeiyaoError("官网触发词正在更新", 409)
+        async with trigger_sync:
+            return await website_triggers.sync(site, library, head_library)
+
     @routes.post("/personal-lora/site/library/download")
     @guarded
     async def download_missing(request):
-        data = await body(request)
+        return await download_compared(await body(request))
+
+    async def download_compared(data, progress=None):
         expected_sha = data.get("sha256")
-        if not isinstance(expected_sha, str) or len(expected_sha) != 64:
+        if not isinstance(expected_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
             raise HeiyaoError("请先比对官网目录，再勾选缺少的 LoRA")
-        return await import_model(data, versioned=True, expected_sha=expected_sha)
+        return await import_model(data, versioned=True, expected_sha=expected_sha, progress=progress)
 
     async def slot_info(raw_name):
         name = lora_key(raw_name)
@@ -156,7 +181,9 @@ def register_website_routes(app, routes, package, state, library, head_library, 
     @routes.post("/personal-lora/site/update")
     @guarded
     async def download_update(request):
-        data = await body(request)
+        return await download_new_version(await body(request))
+
+    async def download_new_version(data, progress=None):
         info = await slot_info(data.get("name"))
         latest = info.get("latest")
         if info["state"] != "update" or not latest["available"] or latest["id"] != data.get("id"):
@@ -172,7 +199,69 @@ def register_website_routes(app, routes, package, state, library, head_library, 
                     pass
             custom = {"short": library.custom(current["name"], source.prompt if source else None),
                       "head": head_library.custom(current["name"], source.head_prompt if source else None)}
-        imported = await import_model(data, versioned=True)
+        imported = await import_model(data, versioned=True, progress=progress)
         return {**imported, "custom": custom}
+
+    operations = {
+        "import": lambda data, report: import_model(data, progress=report),
+        "library/download": download_compared,
+        "update": download_new_version,
+    }
+
+    @routes.get("/personal-lora/site/downloads")
+    @guarded
+    async def active_downloads(request):
+        return {"active": len(tasks)}
+
+    @routes.post("/personal-lora/site/downloads")
+    @guarded
+    async def start_download(request):
+        data = await body(request)
+        job_id = data.get("jobId")
+        operation = data.get("operation")
+        args = data.get("args")
+        if (not isinstance(job_id, str) or not re.fullmatch(UUID, job_id) or not isinstance(operation, str)
+                or operation not in operations or not isinstance(args, dict) or args.get("download") is not True):
+            raise HeiyaoError("下载任务参数无效")
+        if job_id in jobs:
+            return jobs[job_id]
+        if len(tasks) >= 32:
+            raise HeiyaoError("下载队列已满，稍后可重试", 429, "DOWNLOAD_QUEUE_BUSY")
+        if len(jobs) >= 128:
+            done = next((key for key, item in jobs.items() if item["phase"] in {"done", "error"}), None)
+            if done is not None:
+                del jobs[done]
+        job = jobs[job_id] = {"phase": "prepare", "received": 0, "total": None}
+
+        def report(phase, received=0, total=None):
+            job.update(phase=phase, received=received, total=total)
+
+        async def run_download():
+            try:
+                receipt = await operations[operation](args, report)
+                job.update(phase="done", receipt=receipt)
+            except HeiyaoError as error:
+                job.update(phase="error", message=str(error), code=error.code)
+                logging.getLogger(__name__).info("黑曜 LoRA 下载任务结束：%s", error.code)
+            except (OSError, TypeError, ValueError):
+                job.update(phase="error", message="无法完成下载。请检查本地空间、路径和官网连接后重试",
+                           code="DOWNLOAD_FAILED")
+                logging.getLogger(__name__).warning("黑曜 LoRA 下载任务未完成", exc_info=True)
+            except Exception:
+                job.update(phase="error", message="下载任务异常，请重试", code="DOWNLOAD_FAILED")
+                logging.getLogger(__name__).exception("黑曜 LoRA 下载任务异常")
+
+        task = asyncio.create_task(run_download())
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+        return job
+
+    @routes.get("/personal-lora/site/downloads/{job_id}")
+    @guarded
+    async def download_job(request):
+        job = jobs.get(request.match_info["job_id"])
+        if job is None:
+            raise HeiyaoError("下载任务已离开队列。重新点击下载可尝试续传", 404, "DOWNLOAD_JOB_MISSING")
+        return job
 
     return True

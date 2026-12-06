@@ -1,6 +1,8 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
-import { openWebsiteImport } from "./website_import.js";
+import { openWebsiteVersion } from "./website_import.js";
+import { openWebsiteCatalog } from "./website_catalog.js";
+import { websiteRequest } from "./website_api.js";
 import { switchSlotWeight } from "./slot_version.js";
 import { openWebsiteLibrary } from "./website_library.js";
 
@@ -169,19 +171,24 @@ function addSlots(node, name, inputData) {
     const library = element("button", "比对黑曜官网 LoRA 库", "官网比对");
     library.type = "button";
     library.hidden = true;
-    actions.append(library, website, add);
+    const sync = element("button", "同步本机同版权重的官网简短词和头部词，保留自定义词", "更新触发词");
+    sync.type = "button";
+    sync.hidden = true;
+    actions.append(library, website, sync, add);
     toolbar.append(brand, actions);
 
     const cards = element("div");
     cards.className = "personal-lora-cards";
     const message = element("output");
     message.setAttribute("aria-live", "polite");
+    const syncStatus = element("output");
+    syncStatus.setAttribute("aria-live", "polite");
     const details = element("details");
     const preview = element("pre", "拼接后的正向提示词");
     const fallbackNote = element("output");
     fallbackNote.hidden = true;
     details.append(element("summary", "", "正向提示词预览"), preview, fallbackNote);
-    panel.append(toolbar, cards, message, details);
+    panel.append(toolbar, cards, message, syncStatus, details);
 
     const sceneWidget = () => node.widgets?.find((widget) => widget.name === "scene_prompt");
 
@@ -329,7 +336,7 @@ function addSlots(node, name, inputData) {
         });
         version.onclick = () => {
             const original = row.name;
-            openWebsiteImport((result, switchCurrent) => {
+            openWebsiteVersion((result, switchCurrent) => {
                 if (disposed) return;
                 if (switchCurrent && rows.includes(row) && row.name === original) {
                     editStack(() => switchSlotWeight(row, result.name, result.custom ?? {}));
@@ -352,6 +359,7 @@ function addSlots(node, name, inputData) {
         const local = ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname);
         website.hidden = reachedLegacyLimit || !catalog.website_import || !local;
         library.hidden = !catalog.website_library || !local;
+        sync.hidden = !catalog.website_trigger_sync || !local;
         add.title = reachedLegacyLimit
             ? "主服务重启后可添加超过 8 个槽位"
             : "新增 LoRA 槽位";
@@ -376,12 +384,31 @@ function addSlots(node, name, inputData) {
     }
 
     library.onclick = () => openWebsiteLibrary(() => changes.dispatchEvent(new Event("catalog")));
-    website.onclick = () => openWebsiteImport(({name: filename, prompt: text, head_prompt: head, prompt_mode: mode}) => {
-        editStack(() => rows.push({
-            ...blankRow(Boolean(text || head)), name: filename, enabled: true, prompt_mode: mode,
-        }));
-        reload();
+    website.onclick = () => openWebsiteCatalog((results, addToSlots) => {
+        if (disposed) return;
+        if (addToSlots) {
+            const imported = results.map(({ name, prompt, head_prompt, prompt_mode }) => ({
+                ...blankRow(Boolean(prompt || head_prompt)), name, enabled: true, prompt_mode,
+            }));
+            editStack(() => rows.push(...imported));
+        }
+        changes.dispatchEvent(new Event("catalog"));
     }, catalog.website_membership === true);
+    sync.onclick = async () => {
+        sync.disabled = true;
+        syncStatus.textContent = "正在核对本地权重并同步官网两档触发词…";
+        try {
+            const result = await websiteRequest("triggers/sync", {});
+            syncStatus.textContent = "同版 " + result.matched + " 项 · 已同步 " + result.updated + " 项" +
+                (result.protected ? " · 保留 " + result.protected + " 项本机自定义" : "") +
+                (result.skipped ? " · 跳过 " + result.skipped + " 项官网资料待核对" : "");
+            changes.dispatchEvent(new Event("catalog"));
+        } catch (error) {
+            syncStatus.textContent = error.message;
+        } finally {
+            sync.disabled = false;
+        }
+    };
     add.onclick = () => {
         editStack(() => rows.push(blankRow(true)));
         cards.lastElementChild?.querySelector("select")?.focus();

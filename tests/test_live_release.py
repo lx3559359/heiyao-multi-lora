@@ -17,6 +17,7 @@ HEAD = SHORT + ", black hair, hazel eyes"
 class LiveReleaseTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.site = Site.__new__(Site)
+        self.site.data_dir = Path.cwd() / "temp"
         self.site.index = {}
         self.site.local_loras = lambda: {}
         self.site.compare_lock = asyncio.Lock()
@@ -53,6 +54,12 @@ class LiveReleaseTests(unittest.IsolatedAsyncioTestCase):
         result = await self.site.compare_library()
         self.assertEqual(result["unverified"], [])
         self.assertEqual([item["id"] for item in result["missing"]], [RESOURCE_ID])
+
+    async def test_verified_weight_can_be_downloaded_without_published_trigger_words(self):
+        self.summary = "暂未记录固定触发词。\u2028" + MARKER
+        detail = await self.site.detail(RESOURCE_ID)
+        self.assertTrue(detail["available"])
+        self.assertIsNone(detail["prompt"])
 
     async def test_bad_or_duplicate_official_registration_is_not_importable(self):
         for marker in (MARKER.replace("v012", "v013"), MARKER.replace("新角色", "../新角色"), MARKER + "\u2028" + MARKER):

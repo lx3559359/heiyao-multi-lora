@@ -1,26 +1,30 @@
-import { make, websiteAccount, websiteDownload, websiteRequest } from "./website_import.js";
+import { make, sizeText, websiteAccount, websiteDownload, websiteRequest } from "./website_api.js";
+import { catalogCard, catalogFilters } from "./website_cards.js";
 
 export function openWebsiteLibrary(onDownload) {
     const title = "官网 LoRA 库比对";
-    const dialog = make("dialog", "", { className: "personal-lora-dialog personal-lora-website personal-lora-library" });
+    const dialog = make("dialog", "", { className: "personal-lora-dialog personal-lora-website personal-lora-gallery" });
     dialog.setAttribute("aria-label", title);
     const form = make("form", "", { method: "dialog" });
     const totals = make("p", "", { className: "personal-lora-library-totals", hidden: true });
     totals.setAttribute("aria-live", "polite");
-    const filter = make("input", "", { type: "search", placeholder: "筛选缺少的角色或风格" });
-    filter.setAttribute("aria-label", "筛选缺少的 LoRA");
+    const filter = make("input", "", { type: "search", placeholder: "筛选角色或风格" });
+    filter.setAttribute("aria-label", "筛选官网 LoRA");
+    const scope = make("select");
+    scope.setAttribute("aria-label", "按比对结果筛选");
+    scope.append(new Option("本地缺少", "missing"), new Option("本地已有同版", "matched"),
+        new Option("权重待核对", "unverified"), new Option("全部官网 LoRA", "all"),
+        new Option("最新且缺少", "latest"));
     const scanButton = make("button", "重新比对", { type: "button" });
+    const syncButton = make("button", "同步官网最新 LoRA", { type: "button", className: "personal-lora-primary" });
     const searchLine = make("div", "", { className: "personal-lora-website-line" });
-    searchLine.append(filter, scanButton);
+    searchLine.append(filter, scope, scanButton, syncButton);
+    const categories = catalogFilters(make, () => { list.scrollTop = 0; render(); });
     const selectAll = make("input", "", { type: "checkbox" });
-    const selectLabel = make("label", "", { className: "personal-lora-library-line", hidden: true });
-    selectLabel.append(selectAll, make("span", "全选当前筛选结果"));
-    const list = make("ul", "", { className: "personal-lora-library-list", hidden: true });
-    list.setAttribute("aria-label", "缺少的官网 LoRA");
-    const pending = make("details", "", { hidden: true });
-    const pendingSummary = make("summary");
-    const pendingList = make("ul", "", { className: "personal-lora-library-list" });
-    pending.append(pendingSummary, pendingList);
+    const selectLabel = make("label", "", { className: "personal-lora-selection", hidden: true });
+    selectLabel.append(selectAll, make("span", "全选当前可下载卡片"));
+    const list = make("ul", "", { className: "personal-lora-catalog-grid", hidden: true });
+    list.setAttribute("aria-label", "官网 LoRA 比对卡片");
 
     const auth = websiteAccount();
     const { account, quota, login, logout } = auth;
@@ -29,10 +33,11 @@ export function openWebsiteLibrary(onDownload) {
     const controls = make("nav");
     const download = make("button", "下载所选", { type: "button", disabled: true });
     const stop = make("button", "停止后续下载", { type: "button", hidden: true });
-    const close = make("button", "关闭", { type: "submit" });
+    const close = make("button", "关闭", { type: "button" });
+    close.onclick = () => dialog.close();
     controls.append(download, stop, logout, close);
     const progress = make("div", "", { className: "personal-lora-download-progress", hidden: true });
-    form.append(make("strong", title), totals, searchLine, selectLabel, list, pending, account, quota, status, progress, controls);
+    form.append(make("strong", title), totals, searchLine, categories.bar, selectLabel, list, account, quota, status, progress, controls);
     dialog.append(form);
     document.body.append(dialog);
     dialog.showModal();
@@ -51,16 +56,17 @@ export function openWebsiteLibrary(onDownload) {
     function syncControls() {
         download.textContent = selected.size ? "下载所选（" + selected.size + "）" : "下载所选";
         download.disabled = busy || !selected.size;
-        scanButton.disabled = filter.disabled = busy;
+        scanButton.disabled = syncButton.disabled = filter.disabled = scope.disabled = busy;
+        categories.disable(busy);
         close.disabled = downloading;
         login.disabled = logout.disabled = busy;
         selectAll.disabled = busy || !visible.length;
         const visibleSelected = visible.filter(({ id }) => selected.has(id)).length;
         selectAll.checked = visible.length > 0 && visibleSelected === visible.length;
         selectAll.indeterminate = visibleSelected > 0 && visibleSelected < visible.length;
-        for (const input of list.querySelectorAll("input")) {
+        for (const input of list.querySelectorAll("input, button")) {
             input.disabled = busy;
-            if (!input.value.endsWith(":renew")) input.checked = selected.has(input.value);
+            if (input.type === "checkbox" && !input.value.endsWith(":renew")) input.checked = selected.has(input.value);
         }
         stop.hidden = !downloading;
         stop.disabled = stopRequested;
@@ -68,32 +74,41 @@ export function openWebsiteLibrary(onDownload) {
 
     function render() {
         if (!result) return;
-        const { local_count, website_count, matched_count, missing, unverified } = result;
+        const { local_count, website_count, matched_count, missing, matched = [], unverified } = result;
         totals.hidden = false;
         totals.textContent = "本地 " + local_count + " · 官网 " + website_count +
             " · 已有官网同版 " + matched_count + " · 缺少 " + missing.length +
             (unverified.length ? " · 待核对 " + unverified.length : "");
-        pending.hidden = !unverified.length;
-        pendingSummary.textContent = "查看 " + unverified.length + " 条权重登记待核对的 LoRA";
-        pendingList.replaceChildren(...unverified.map(({ title }) => make("li", title)));
         const term = filter.value.trim().toLocaleLowerCase();
-        visible = missing.filter(({ title }) => title.toLocaleLowerCase().includes(term));
-        list.hidden = !missing.length;
-        selectLabel.hidden = !missing.length;
+        const groups = { missing, matched, unverified };
+        const latest = scope.value === "latest";
+        const scopes = scope.value === "all" ? Object.keys(groups) : [latest ? "missing" : scope.value];
+        const cards = scopes.flatMap((state) => groups[state].filter((item) =>
+            item.title.toLocaleLowerCase().includes(term) && categories.matches(item) && (!latest || item.latest))
+            .map((item) => ({ item, state })));
+        if (latest) cards.sort((a, b) => String(b.item.publishedAt ?? "").localeCompare(String(a.item.publishedAt ?? "")));
+        visible = cards.filter(({ state }) => state === "missing").map(({ item }) => item);
+        list.hidden = false;
+        selectLabel.hidden = !visible.length;
         const scroll = list.scrollTop;
-        const rows = visible.map((item) => {
-            const { id, title, bytes } = item;
-            const row = make("li");
-            const label = make("label", "", { className: "personal-lora-library-line" });
-            const input = make("input", "", { type: "checkbox", value: id });
-            input.onchange = () => {
-                if (input.checked) selected.add(id);
-                else selected.delete(id);
-                syncControls();
-            };
-            label.append(input, make("span", title), make("small", (bytes / 1024 ** 2).toFixed(1) + " MB"));
-            row.append(label);
-            if (errors.has(id)) row.append(make("small", errors.get(id), { className: "personal-lora-library-error" }));
+        const labels = { missing: "本地缺少", matched: "已有同版", unverified: "权重待核对" };
+        const rows = cards.map(({ item, state }) => {
+            const { id } = item;
+            const row = catalogCard(make, item, {
+                status: item.partial_bytes > 0 && state === "missing" ? "可续传" : labels[state],
+                checked: selected.has(id),
+                onSelect: state === "missing" ? (checked) => {
+                    if (checked) selected.add(id);
+                    else selected.delete(id);
+                    syncControls();
+                } : undefined,
+            });
+            if (item.partial_bytes > 0 && state === "missing") row.append(make("small", "已保留 " + sizeText(item.partial_bytes)));
+            if (errors.has(id)) {
+                const retry = make("button", "重试 / 续传", { type: "button" });
+                retry.onclick = () => run(() => downloadSelected(id));
+                row.append(make("small", errors.get(id), { className: "personal-lora-library-error" }), retry);
+            }
             if (renewals.has(id)) {
                 const renewLabel = make("label", "", { className: "personal-lora-library-error" });
                 const renew = make("input", "", { type: "checkbox", value: id + ":renew", checked: renewals.get(id) });
@@ -103,7 +118,7 @@ export function openWebsiteLibrary(onDownload) {
             }
             return row;
         });
-        list.replaceChildren(...(visible.length || !missing.length ? rows : [make("li", "当前筛选没有匹配项。")]));
+        list.replaceChildren(...(rows.length ? rows : [make("li", "当前筛选没有匹配项。")]));
         list.scrollTop = scroll;
         syncControls();
     }
@@ -123,7 +138,7 @@ export function openWebsiteLibrary(onDownload) {
         }
     }
 
-    async function scan() {
+    async function scan(latest = false) {
         status.textContent = "正在比对官网目录和本地权重，首次扫描需读取文件校验值…";
         const fresh = await websiteRequest("library");
         const missingIds = new Set(fresh.missing.map(({ id }) => id));
@@ -131,12 +146,21 @@ export function openWebsiteLibrary(onDownload) {
         for (const id of errors.keys()) if (!renewals.has(id) || !missingIds.has(id)) errors.delete(id);
         for (const id of renewals.keys()) if (!missingIds.has(id)) renewals.delete(id);
         result = fresh;
+        categories.setOptions([...fresh.missing, ...(fresh.matched ?? []), ...fresh.unverified]);
+        if (latest) {
+            scope.value = "latest";
+            const newest = new Set(fresh.missing.filter((item) => item.latest).map((item) => item.id));
+            for (const id of selected) if (!newest.has(id)) selected.delete(id);
+        }
         render();
-        status.textContent = fresh.missing.length ? "勾选要下载的 LoRA，通过官网账号核销下载额度。"
+        const count = fresh.missing.filter((item) => item.latest).length;
+        status.textContent = latest ? "官网目录已同步 · " + count + " 个最新版本待下载"
+            : fresh.missing.length ? "勾选缺少的卡片后下载，已下载片段会保留。"
             : "已核对的官网 LoRA 均在本地。";
     }
 
     filter.oninput = render;
+    scope.onchange = () => { list.scrollTop = 0; render(); };
     filter.addEventListener("keydown", (event) => {
         if (event.key === "Enter") event.preventDefault();
     });
@@ -148,6 +172,7 @@ export function openWebsiteLibrary(onDownload) {
         syncControls();
     };
     scanButton.onclick = () => run(scan);
+    syncButton.onclick = () => run(() => scan(true));
     login.onclick = () => run(async () => {
         await auth.signIn();
         status.textContent = "已登录官网，可下载勾选的 LoRA。";
@@ -169,10 +194,9 @@ export function openWebsiteLibrary(onDownload) {
             stop.click();
         }
     });
-    form.addEventListener("submit", (event) => {
-        if (event.submitter !== close || downloading) event.preventDefault();
-    });
-    download.onclick = () => run(async () => {
+    form.addEventListener("submit", (event) => event.preventDefault());
+    async function downloadSelected(onlyId) {
+        if (onlyId) selected.add(onlyId);
         if (!auth.session) {
             auth.requireLogin();
             status.textContent = "请先登录官网，勾选的 LoRA 已保留。";
@@ -180,7 +204,7 @@ export function openWebsiteLibrary(onDownload) {
         }
         downloading = true;
         syncControls();
-        const queue = result.missing.filter(({ id }) => selected.has(id));
+        const queue = result.missing.filter(({ id }) => onlyId ? id === onlyId : selected.has(id));
         const session = auth.session;
         const attempted = new Set();
         const active = new Set();
@@ -204,6 +228,7 @@ export function openWebsiteLibrary(onDownload) {
                     }, progress, item.title);
                     const available = result.missing.filter(({ sha256 }) => sha256 === item.sha256);
                     result.matched_count += available.length;
+                    (result.matched ??= []).push(...available);
                     if (!receipt.reused) result.local_count++;
                     result.missing = result.missing.filter(({ sha256 }) => sha256 !== item.sha256);
                     for (const { id } of available) {
@@ -234,8 +259,9 @@ export function openWebsiteLibrary(onDownload) {
         status.textContent = "本次完成 " + completed + " 项 · 失败 " + failed + " 项" +
             (earlier ? " · 此前失败待重试 " + earlier + " 项" : "") +
             (stopRequested ? " · 已停止后续下载" : "") + (reason ? " · " + reason : "");
-        await auth.refreshQuota();
-    });
+        void auth.refreshQuota();
+    }
+    download.onclick = () => run(() => downloadSelected());
     void auth.refreshQuota();
     void run(scan);
 }

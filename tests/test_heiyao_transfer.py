@@ -46,6 +46,9 @@ class WebsiteTransferTests(unittest.IsolatedAsyncioTestCase):
         self.ticket_status = 200
         self.ticket_error = "SITE_BUSY"
         self.download_requests = 0
+        self.range_headers = []
+        self.disconnect_first = False
+        self.resume_after_disconnect = False
         self.bundle_requests = 0
         self.standalone = True
         self.weight_on_second_page = False
@@ -84,10 +87,23 @@ class WebsiteTransferTests(unittest.IsolatedAsyncioTestCase):
 
         async def download(request):
             self.download_requests += 1
+            self.range_headers.append(request.headers.get("Range"))
             self.assertNotIn("Authorization", request.headers)
             self.transfer_connections.append(request.transport)
             if request.match_info["id"] == SECOND_RESOURCE:
                 return web.Response(body=b"second")
+            if self.disconnect_first and self.download_requests == 1:
+                stream = web.StreamResponse(headers={"Content-Length": str(len(CHECKPOINT))})
+                await stream.prepare(request)
+                await stream.write(CHECKPOINT[:5])
+                request.transport.close()
+                return stream
+            if self.disconnect_first and not self.resume_after_disconnect:
+                return web.Response(status=503)
+            if self.resume_after_disconnect and request.headers.get("Range") == "bytes=5-":
+                return web.Response(status=206, body=CHECKPOINT[5:], headers={
+                    "Content-Range": f"bytes 5-{len(CHECKPOINT) - 1}/{len(CHECKPOINT)}",
+                })
             if self.release_first:
                 self.first_started.set()
                 await self.release_first.wait()
@@ -294,6 +310,63 @@ class WebsiteTransferTests(unittest.IsolatedAsyncioTestCase):
         self.download_status = 200
         await self.site.get_weight(RESOURCE, session, allow_download=True)
         self.assertEqual(self.ticket_requests, 1)
+
+    async def test_restart_preserves_partial_file_and_reuses_ticket_with_range(self):
+        self.disconnect_first = True
+        session = await self.site.login("test-account", "local-test-credential")
+        with self.assertRaisesRegex(HeiyaoError, "保留进度|重试续传"):
+            await self.site.get_weight(RESOURCE, session, allow_download=True)
+        partials = list((self.site.data_dir / "download-parts").glob("*.part"))
+        self.assertEqual([path.read_bytes() for path in partials], [CHECKPOINT[:5]])
+        self.assertEqual(self.range_headers, [None, "bytes=5-", "bytes=5-"])
+        self.assertEqual(list(self.root.rglob("*.safetensors")), [])
+        await self.site.close()
+        self.resume_after_disconnect = True
+        restarted = Site(self.root, self.site.data_dir)
+        self.addAsyncCleanup(restarted.close)
+        session = await restarted.login("test-account", "local-test-credential")
+        name, _, reused = await restarted.get_weight(RESOURCE, session, allow_download=True)
+        self.assertFalse(reused)
+        self.assertEqual(name, "黑曜LoRa/" + FILENAME)
+        self.assertEqual((self.root / name).read_bytes(), CHECKPOINT)
+        self.assertEqual(self.range_headers[-1], "bytes=5-")
+        self.assertEqual(self.ticket_requests, 1)
+        self.assertFalse(partials[0].exists())
+
+    async def test_full_response_restarts_a_partial_without_appending_duplicate_bytes(self):
+        resource = await self.site.resource(RESOURCE)
+        partial = self.site.partial_path(resource.sha256, resource.size)
+        partial.parent.mkdir()
+        partial.write_bytes(CHECKPOINT[:5])
+        session = await self.site.login("test-account", "local-test-credential")
+        name, _, _ = await self.site.get_weight(RESOURCE, session, allow_download=True)
+        self.assertEqual(self.range_headers, ["bytes=5-"])
+        self.assertEqual((self.root / name).read_bytes(), CHECKPOINT)
+
+    async def test_wrong_content_range_preserves_valid_prefix_and_does_not_publish_weight(self):
+        resource = await self.site.resource(RESOURCE)
+        partial = self.site.partial_path(resource.sha256, resource.size)
+        partial.parent.mkdir()
+        partial.write_bytes(CHECKPOINT[:5])
+        self.download_status = 206
+        self.download_body = CHECKPOINT[3:]
+        self.download_headers = {"Content-Range": f"bytes 3-{len(CHECKPOINT) - 1}/{len(CHECKPOINT)}"}
+        session = await self.site.login("test-account", "local-test-credential")
+        with self.assertRaisesRegex(HeiyaoError, "续传范围"):
+            await self.site.get_weight(RESOURCE, session, allow_download=True)
+        self.assertEqual(partial.read_bytes(), CHECKPOINT[:5])
+        self.assertFalse((self.root / "黑曜LoRa" / FILENAME).exists())
+
+    async def test_flat_destination_preserves_a_same_name_different_weight(self):
+        original = self.root / "黑曜LoRa" / FILENAME
+        original.parent.mkdir()
+        original.write_bytes(b"original")
+        session = await self.site.login("test-account", "local-test-credential")
+        name, _, _ = await self.site.get_weight(RESOURCE, session, allow_download=True)
+        self.assertEqual(Path(name).parent.as_posix(), "黑曜LoRa")
+        self.assertNotEqual(Path(name).name, FILENAME)
+        self.assertEqual(original.read_bytes(), b"original")
+        self.assertEqual((self.root / name).read_bytes(), CHECKPOINT)
 
     async def test_ambiguous_ticket_failure_needs_explicit_renewal(self):
         session = await self.site.login("test-account", "local-test-credential")

@@ -98,9 +98,10 @@ def head_fallback_slots(slots, head_defaults):
 
 
 class Library:
-    def __init__(self, path, examples):
+    def __init__(self, path, examples, website=None):
         self.path = Path(path)
         self.examples = examples
+        self.website = website
         self.lock = RLock()
 
     def _read_user(self):
@@ -112,19 +113,21 @@ class Library:
 
     def read(self):
         with self.lock:
-            return self.examples | self._read_user()
+            return self.defaults() | self._read_user()
+
+    def defaults(self):
+        return self.examples | (self.website() if self.website else {})
+
+    def user_names(self):
+        with self.lock:
+            return set(self._read_user())
 
     def custom(self, name, official=None):
         with self.lock:
             value = self._read_user().get(name)
-            if value is not None and value not in (self.examples.get(name), official):
+            if value is not None and value not in (self.defaults().get(name), official):
                 return value
         return None
-
-    def remember_import(self, name, prompt):
-        with self.lock:
-            if name not in self._read_user():
-                self.save(name, prompt)
 
     def save(self, name, prompt):
         key = lora_key(name)
@@ -135,7 +138,7 @@ class Library:
             records = self._read_user()
             records[key] = prompt
             self._write_user(records)
-            return self.examples | records
+            return self.defaults() | records
 
     def _write_user(self, records, *, only_if_missing=False):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -156,8 +159,8 @@ class Library:
             pending.unlink(missing_ok=True)
 
 
-def prepare_head_library(state, examples, short_library):
-    library = Library(state / "head_presets.json", examples)
+def prepare_head_library(state, examples, short_library, website=None):
+    library = Library(state / "head_presets.json", examples, website)
     legacy = Library(state / "head_triggers.json", {})
     if legacy.path.is_file() and not library.path.exists():
         # The old importer saved a copy of the short default when no head text existed.

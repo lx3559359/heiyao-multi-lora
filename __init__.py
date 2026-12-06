@@ -13,6 +13,7 @@ from .heiyao_import import fingerprint as weight_file_fingerprint
 from .heiyao_routes import register_website_routes
 from .runtime_storage import lora_catalog, lora_root, prepare_state, resolve_lora
 from .prompt_stack import Library, compose, decode_slots, head_fallback_slots, lora_key, prepare_head_library, text_field
+from .website_triggers import WebsiteTriggers
 
 
 PACKAGE = Path(__file__).resolve().parent
@@ -21,11 +22,13 @@ with (PACKAGE / "data" / "examples.json").open(encoding="utf-8") as source:
 with (PACKAGE / "data" / "heads.json").open(encoding="utf-8") as source:
     HEAD_EXAMPLES = json.load(source)
 STATE = prepare_state(PACKAGE, folder_paths)
-LIBRARY = Library(STATE / "triggers.json", EXAMPLES)
-HEAD_LIBRARY = prepare_head_library(STATE, HEAD_EXAMPLES, LIBRARY)
 NODE_ID = "PersonalLoRALoader"
 LORA_ROOT = lora_root(folder_paths)
 LORA_EXTENSIONS = folder_paths.supported_pt_extensions
+WEBSITE_TRIGGERS = WebsiteTriggers(STATE / "website_triggers.json",
+                                   lambda name: resolve_lora(LORA_ROOT, name, LORA_EXTENSIONS))
+LIBRARY = Library(STATE / "triggers.json", EXAMPLES, lambda: WEBSITE_TRIGGERS.defaults("short"))
+HEAD_LIBRARY = prepare_head_library(STATE, HEAD_EXAMPLES, LIBRARY, lambda: WEBSITE_TRIGGERS.defaults("head"))
 LORA_METADATA = ("return_metadata" in signature(comfy.utils.load_torch_file).parameters
                  and "lora_metadata" in signature(comfy.sd.load_lora_for_models).parameters)
 
@@ -95,7 +98,7 @@ class PersonalLoRALoader:
 
 routes = PromptServer.instance.routes
 WEBSITE_IMPORT = register_website_routes(
-    PromptServer.instance.app, routes, PACKAGE, STATE, LIBRARY, HEAD_LIBRARY, LORA_ROOT, LORA_EXTENSIONS,
+    PromptServer.instance.app, routes, PACKAGE, STATE, LIBRARY, HEAD_LIBRARY, LORA_ROOT, LORA_EXTENSIONS, WEBSITE_TRIGGERS,
 )
 
 
@@ -104,7 +107,7 @@ async def get_catalog(request):
     return web.json_response({"loras": list(catalog()), "defaults": LIBRARY.read(),
                               "head_defaults": HEAD_LIBRARY.read(), "dynamic_slots": True, "website_import": WEBSITE_IMPORT,
                               "website_membership": WEBSITE_IMPORT, "website_updates": WEBSITE_IMPORT,
-                              "website_library": WEBSITE_IMPORT})
+                              "website_library": WEBSITE_IMPORT, "website_trigger_sync": WEBSITE_IMPORT})
 
 
 @routes.put("/personal-lora/default")
@@ -140,5 +143,5 @@ async def preview(request):
 
 
 NODE_CLASS_MAPPINGS = {NODE_ID: PersonalLoRALoader}
-NODE_DISPLAY_NAME_MAPPINGS = {NODE_ID: "个人多 LoRA 加载器"}
+NODE_DISPLAY_NAME_MAPPINGS = {NODE_ID: "黑曜Clip LoRa加载器"}
 WEB_DIRECTORY = "./web"

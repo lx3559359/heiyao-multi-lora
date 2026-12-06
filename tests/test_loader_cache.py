@@ -1,3 +1,4 @@
+import asyncio
 import importlib.util
 import json
 import os
@@ -77,6 +78,88 @@ class LoaderCacheTests(unittest.TestCase):
 
 
 class LoaderRouteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_download_job_is_idempotent_and_reports_a_result_after_the_post_finishes(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        plugin = load_plugin(root)
+        plugin.LORA_ROOT.mkdir(parents=True)
+        name = "downloaded.safetensors"
+        (plugin.LORA_ROOT / name).touch()
+        gate = asyncio.Event()
+        calls = []
+
+        class Site:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def close(self, app):
+                pass
+
+            async def import_weight(self, resource_id, handle, **kwargs):
+                calls.append(resource_id)
+                kwargs["progress"]("resume", 5, 10)
+                await gate.wait()
+                resource = SimpleNamespace(prompt="Official short", head_prompt="")
+                return name, resource, False
+
+        job_id = "11111111-1111-1111-1111-111111111111"
+        async def body():
+            return {"jobId": job_id, "operation": "import", "args": {"id": "known", "download": True}}
+
+        request = SimpleNamespace(json=body, method="POST", remote="127.0.0.1", host="localhost",
+                                  scheme="http", headers={"Origin": "http://localhost"}, match_info={"job_id": job_id})
+        app, routes = web.Application(), web.RouteTableDef()
+        with patch.dict(plugin.register_website_routes.__globals__, {"Site": Site}):
+            plugin.register_website_routes(app, routes, plugin.PACKAGE, plugin.STATE, plugin.LIBRARY,
+                                           plugin.HEAD_LIBRARY, plugin.LORA_ROOT, plugin.LORA_EXTENSIONS,
+                                           plugin.WEBSITE_TRIGGERS)
+        start = next(r.handler for r in routes if r.method == "POST" and r.path.endswith("/downloads"))
+        progress = next(r.handler for r in routes if r.path.endswith("/downloads/{job_id}"))
+        self.assertEqual(json.loads((await start(request)).text)["phase"], "prepare")
+        await asyncio.sleep(0)
+        self.assertEqual(json.loads((await start(request)).text)["received"], 5)
+        self.assertEqual(calls, ["known"])
+        gate.set()
+        await asyncio.sleep(0)
+        response = json.loads((await progress(request)).text)
+        self.assertEqual(response["phase"], "done")
+        self.assertEqual(response["receipt"]["name"], name)
+
+    async def test_trigger_sync_updates_same_weight_and_preserves_user_text(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        plugin = load_plugin(root)
+        weight = plugin.LORA_ROOT / "renamed.safetensors"
+        weight.parent.mkdir(parents=True)
+        weight.write_bytes(b"verified")
+        plugin.LIBRARY.save(weight.name, "My short")
+        resource = SimpleNamespace(sha256="a" * 64, size=8, version="v002",
+                                   prompt="Website short", head_prompt="Website head")
+        signature = tuple(plugin.WEBSITE_TRIGGERS.signature(weight.name))
+        card = {"id": "release", "sha256": resource.sha256, "bytes": resource.size,
+                "version": resource.version, "local_names": [weight.name]}
+
+        async def compare():
+            return {"matched": [card]}
+
+        async def read(_):
+            return resource
+
+        site = SimpleNamespace(compare_library=compare, resource=read,
+                               local_fingerprints={weight.name: (signature, resource.sha256)})
+        sync = plugin.WEBSITE_TRIGGERS.sync
+        self.assertEqual((await sync(site, plugin.LIBRARY, plugin.HEAD_LIBRARY))["updated"], 1)
+        self.assertEqual(plugin.LIBRARY.read()[weight.name], "My short")
+        self.assertEqual(plugin.HEAD_LIBRARY.read()[weight.name], "Website head")
+        self.assertEqual((await sync(site, plugin.LIBRARY, plugin.HEAD_LIBRARY))["updated"], 0)
+
+        resource.sha256 = "b" * 64
+        resource.head_prompt = "Different weight"
+        self.assertEqual((await sync(site, plugin.LIBRARY, plugin.HEAD_LIBRARY))["updated"], 0)
+        self.assertEqual(plugin.HEAD_LIBRARY.read()[weight.name], "Website head")
+
+        weight.write_bytes(b"changed contents")
+        self.assertNotIn(weight.name, plugin.HEAD_LIBRARY.read())
+        self.assertEqual(plugin.LIBRARY.read()[weight.name], "My short")
+
     async def test_preview_reports_which_active_slots_fell_back(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         plugin = load_plugin(root)
@@ -163,7 +246,8 @@ class LoaderRouteTests(unittest.IsolatedAsyncioTestCase):
         app, routes = web.Application(), web.RouteTableDef()
         with patch.dict(plugin.register_website_routes.__globals__, {"Site": Site, "inspect_slot": inspect_slot}):
             plugin.register_website_routes(app, routes, plugin.PACKAGE, plugin.STATE, plugin.LIBRARY,
-                                           plugin.HEAD_LIBRARY, plugin.LORA_ROOT, plugin.LORA_EXTENSIONS)
+                                           plugin.HEAD_LIBRARY, plugin.LORA_ROOT, plugin.LORA_EXTENSIONS,
+                                           plugin.WEBSITE_TRIGGERS)
             update = next(route.handler for route in routes if route.method == "POST"
                           and route.path == "/personal-lora/site/update")
             request = SimpleNamespace(json=body, content_type="application/json", method="POST",

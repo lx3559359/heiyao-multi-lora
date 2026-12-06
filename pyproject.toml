@@ -1,14 +1,17 @@
 [project]
 name = "heiyao-multi-lora"
-version = "1.4.6"
-description = "由黑曜资源提供的多 LoRA 加载器，支持自定义槽位、简短和头部特征两档触发词，以及官网版本导入。"
+version = "1.5.0"
+description = """黑曜Clip LoRa加载器用于在 ComfyUI 画布中叠加多组 LoRA，可逐槽启停、调节强度、选择简短词或完整头部词，并连接 MODEL、CLIP 和正向提示词。
+使用方法：安装后重启 ComfyUI，添加「黑曜Clip LoRa加载器」，接入 MODEL 和可选 CLIP，将正向提示词输出连接到文本编码节点。在本机页面打开「官网导入」或「官网比对」，按作品、类型和底模筛选角色卡片，勾选后下载，或下载并添加到新槽位。
+「同步官网最新 LoRA」检查官网同款新版并列出本地缺少项。下载可重试及断点续传，校验通过后保存至 models/loras/黑曜LoRa/。点击「更新触发词」同步已安装同版权重的两个官网档位，自定义词继续优先。"""
 requires-python = ">=3.11"
 dependencies = []
 
 [project.urls]
 Repository = "https://github.com/lx3559359/heiyao-multi-lora"
 Homepage = "https://openheiyao.top/"
+Documentation = "https://github.com/lx3559359/heiyao-multi-lora#readme"
 
 [tool.comfy]
 PublisherId = "heiyao-resources"
-DisplayName = "黑曜资源 · 个人多 LoRA 加载器"
+DisplayName = "黑曜Clip LoRa加载器"
