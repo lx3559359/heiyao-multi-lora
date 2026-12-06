@@ -678,7 +678,12 @@ class Site:
         if partial.exists() and partial.stat().st_size > resource.size:
             partial.unlink()
         if not partial.exists() or partial.stat().st_size != resource.size:
+            received = partial.stat().st_size if partial.exists() else 0
+            if progress is not None:
+                progress("authorizing", received, resource.size)
             key, path = await self.ticket(handle, resource, file_id, renew_ticket)
+            if progress is not None:
+                progress("prepare", received, resource.size)
             for attempt in range(3):
                 try:
                     await self.download(path, resource, partial, progress=progress)

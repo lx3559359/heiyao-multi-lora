@@ -2,7 +2,9 @@ import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 import { openWebsiteVersion } from "./website_import.js";
 import { openWebsiteCatalog } from "./website_catalog.js";
-import { websiteRequest } from "./website_api.js";
+import { websiteEvents, websiteRequest } from "./website_api.js";
+import { openDownloadCenter } from "./website_download_center.js";
+import { openFavoriteWorks } from "./website_favorite_works.js";
 import { switchSlotWeight } from "./slot_version.js";
 import { openWebsiteLibrary } from "./website_library.js";
 
@@ -174,7 +176,17 @@ function addSlots(node, name, inputData) {
     const sync = element("button", "同步本机同版权重的官网简短词和头部词，保留自定义词", "更新触发词");
     sync.type = "button";
     sync.hidden = true;
-    actions.append(library, website, sync, add);
+    const downloads = element("button", "查看并控制官网 LoRA 下载", "下载中心");
+    downloads.type = "button";
+    downloads.hidden = true;
+    downloads.onclick = openDownloadCenter;
+    const favorites = element("button", "管理收藏并同步关注的作品", "作品收藏");
+    favorites.type = "button";
+    favorites.hidden = true;
+    favorites.onclick = () => openFavoriteWorks(() => openWebsiteLibrary(
+        () => changes.dispatchEvent(new Event("catalog")), { onlyFavorites: true, latest: true },
+    ));
+    actions.append(library, website, downloads, favorites, sync, add);
     toolbar.append(brand, actions);
 
     const cards = element("div");
@@ -360,6 +372,8 @@ function addSlots(node, name, inputData) {
         website.hidden = reachedLegacyLimit || !catalog.website_import || !local;
         library.hidden = !catalog.website_library || !local;
         sync.hidden = !catalog.website_trigger_sync || !local;
+        downloads.hidden = !catalog.website_download_center || !local;
+        favorites.hidden = !catalog.website_download_center || !local;
         add.title = reachedLegacyLimit
             ? "主服务重启后可添加超过 8 个槽位"
             : "新增 LoRA 槽位";
@@ -456,11 +470,13 @@ function addSlots(node, name, inputData) {
     node.onRemoved = function (...args) {
         disposed = true;
         changes.removeEventListener("catalog", reload);
+        websiteEvents.removeEventListener("catalog", reload);
         clearTimeout(timer);
         return removed?.apply(this, args);
     };
     renderCards();
     changes.addEventListener("catalog", reload);
+    websiteEvents.addEventListener("catalog", reload);
     reload();
     return { widget };
 }

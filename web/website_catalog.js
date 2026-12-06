@@ -1,5 +1,6 @@
 import { make, sizeText, websiteAccount, websiteDownload, websiteRequest } from "./website_api.js";
-import { catalogCard, catalogFilters } from "./website_cards.js";
+import { catalogCard, catalogFavorites, catalogFilters } from "./website_cards.js";
+import { openDownloadCenter } from "./website_download_center.js";
 
 const downloadLimits = new Set(["DOWNLOAD_QUOTA_EXHAUSTED", "DOWNLOAD_MEMBERSHIP_REQUIRED"]);
 
@@ -34,6 +35,11 @@ export function openWebsiteCatalog(onComplete, showMembership) {
     const auth = websiteAccount(showMembership);
     const status = make("output");
     status.setAttribute("aria-live", "polite");
+    const favorites = catalogFavorites(make, categories, websiteRequest, () => {
+        for (const [id, item] of selected) if (!favorites.matches(item)) selected.delete(id);
+        list.scrollTop = 0;
+        render();
+    }, (error) => { status.textContent = error.message; });
     const progress = make("div", "", { className: "personal-lora-download-progress", hidden: true });
     const controls = make("nav");
     const download = make("button", "下载所选", { type: "button" });
@@ -41,13 +47,15 @@ export function openWebsiteCatalog(onComplete, showMembership) {
     const stop = make("button", "停止后续下载", { type: "button", hidden: true });
     const close = make("button", "关闭", { type: "button" });
     close.onclick = () => dialog.close();
-    controls.append(importMode, download, add, stop, auth.logout, close);
-    form.append(make("strong", title), searchLine, categories.bar, selectLabel, list, details,
+    const center = make("button", "下载中心", { type: "button" });
+    center.onclick = openDownloadCenter;
+    controls.append(importMode, download, add, stop, center, auth.logout, close);
+    form.append(make("strong", title), searchLine, categories.bar, favorites.bar, selectLabel, list, details,
         auth.account, auth.quota, status, progress, controls);
     dialog.append(form);
     document.body.append(dialog);
     dialog.showModal();
-    dialog.addEventListener("close", () => dialog.remove(), { once: true });
+    dialog.addEventListener("close", () => { favorites.dispose(); dialog.remove(); }, { once: true });
 
     let results = [];
     let items = [];
@@ -67,6 +75,7 @@ export function openWebsiteCatalog(onComplete, showMembership) {
         add.disabled = download.disabled = busy || !selected.size;
         search.disabled = query.disabled = importMode.disabled = auth.login.disabled = auth.logout.disabled = busy;
         categories.disable(busy);
+        favorites.disable(busy);
         const visibleSelected = items.filter(({ id }) => selected.has(id)).length;
         selectLabel.hidden = !items.length;
         selectAll.disabled = busy || !items.length;
@@ -82,7 +91,7 @@ export function openWebsiteCatalog(onComplete, showMembership) {
     }
 
     function render() {
-        items = results.filter(categories.matches);
+        items = results.filter((item) => categories.matches(item) && favorites.matches(item));
         const scroll = list.scrollTop;
         list.hidden = !items.length;
         list.replaceChildren(...items.map((item) => {
@@ -204,6 +213,7 @@ export function openWebsiteCatalog(onComplete, showMembership) {
         const queue = onlyItem ? [onlyItem] : Array.from(selected.values());
         let completedCount = 0;
         let failed = 0;
+        let paused = 0;
         let reason = "";
         for (const item of queue) {
             if (stopRequested) break;
@@ -221,6 +231,12 @@ export function openWebsiteCatalog(onComplete, showMembership) {
                 renewals.delete(item.id);
                 completedCount++;
             } catch (error) {
+                if (error.code === "DOWNLOAD_PAUSED") {
+                    paused++;
+                    selected.delete(item.id);
+                    completed.set(item.id, "已暂停");
+                    continue;
+                }
                 failed++;
                 errors.set(item.id, { message: error.message, addToSlots });
                 if (error.code === "NEW_TICKET_REQUIRED") renewals.set(item.id, false);
@@ -237,11 +253,13 @@ export function openWebsiteCatalog(onComplete, showMembership) {
         if (imported.size) onComplete(Array.from(imported.values()), addToSlots);
         render();
         status.textContent = "完成 " + completedCount + " 项 · 失败 " + failed + " 项"
+            + (paused ? " · " + paused + " 项已暂停，可在下载中心继续" : "")
             + (stopRequested ? " · 已停止后续下载" : "") + (reason ? " · " + reason : "");
         void auth.refreshQuota();
     }
     download.onclick = () => run(() => transfer(false));
     add.onclick = () => run(() => transfer(true));
     void auth.refreshQuota();
+    void favorites.load();
     void run(searchCatalog);
 }

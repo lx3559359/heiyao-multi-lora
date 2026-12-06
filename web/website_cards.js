@@ -1,3 +1,5 @@
+import { websiteEvents } from "./website_api.js";
+
 export function catalogCard(make, item, { checked, onSelect, onDetails, status } = {}) {
     const card = make("li", "", { className: "personal-lora-catalog-card" });
     const trigger = make(onSelect ? "label" : "div", "", { className: "personal-lora-catalog-cover" });
@@ -51,7 +53,75 @@ export function catalogFilters(make, onChange) {
         }
     }
 
-    return { bar, setOptions, matches: (item) => choices.every(({ field, select }) => (
+    return { bar, setOptions, work: () => choices[0].select.value,
+        matches: (item) => choices.every(({ field, select }) => (
         !select.value || item[field] === select.value
     )), disable: (disabled) => choices.forEach(({ select }) => { select.disabled = disabled; }) };
+}
+
+export function catalogFavorites(make, filters, request, onChange, onError, onlyFavorites = false) {
+    const bar = make("div", "", { className: "personal-lora-favorite-tools" });
+    const only = make("input", "", { type: "checkbox", checked: onlyFavorites });
+    const label = make("label", "", { className: "personal-lora-selection" });
+    label.append(only, "只看收藏作品");
+    const toggle = make("button", "收藏作品", { type: "button", disabled: true });
+    bar.append(label, toggle);
+    let works = new Set();
+    let ready = false;
+    let busy = false;
+    let locked = false;
+
+    function apply(worksList) {
+        works = new Set(worksList);
+        ready = true;
+        onChange();
+        render();
+    }
+
+    const onFavorites = (event) => apply(event.detail);
+    websiteEvents.addEventListener("favorites", onFavorites);
+
+    function render() {
+        const work = filters.work();
+        const valid = work && work !== "未注明";
+        toggle.textContent = valid ? (works.has(work) ? "取消收藏《" : "收藏《") + work + "》" : "收藏作品";
+        toggle.title = valid ? "" : "先在作品筛选中选一个作品";
+        toggle.disabled = !ready || !valid || busy || locked;
+        only.disabled = !ready || locked;
+    }
+
+    async function load() {
+        try {
+            const result = await request("favorites");
+            apply(result.works);
+        } catch (error) {
+            onError(error);
+        } finally {
+            render();
+        }
+    }
+
+    toggle.onclick = async () => {
+        const work = filters.work();
+        busy = true;
+        render();
+        try {
+            const result = await request("favorites", { work, favorited: !works.has(work) });
+            websiteEvents.dispatchEvent(new CustomEvent("favorites", { detail: result.works }));
+        } catch (error) {
+            onError(error);
+        } finally {
+            busy = false;
+            render();
+        }
+    };
+    only.onchange = onChange;
+
+    return {
+        bar, load, render,
+        dispose: () => websiteEvents.removeEventListener("favorites", onFavorites),
+        get only() { return only.checked; },
+        matches: (item) => !only.checked || works.has(item.work),
+        disable: (disabled) => { locked = disabled; render(); },
+    };
 }

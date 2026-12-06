@@ -1,7 +1,8 @@
 import { make, sizeText, websiteAccount, websiteDownload, websiteRequest } from "./website_api.js";
-import { catalogCard, catalogFilters } from "./website_cards.js";
+import { catalogCard, catalogFavorites, catalogFilters } from "./website_cards.js";
+import { openDownloadCenter } from "./website_download_center.js";
 
-export function openWebsiteLibrary(onDownload) {
+export function openWebsiteLibrary(onDownload, options = {}) {
     const title = "官网 LoRA 库比对";
     const dialog = make("dialog", "", { className: "personal-lora-dialog personal-lora-website personal-lora-gallery" });
     dialog.setAttribute("aria-label", title);
@@ -30,18 +31,26 @@ export function openWebsiteLibrary(onDownload) {
     const { account, quota, login, logout } = auth;
     const status = make("output");
     status.setAttribute("aria-live", "polite");
+    const favorites = catalogFavorites(make, categories, websiteRequest, () => {
+        list.scrollTop = 0;
+        if (result) for (const item of result.missing) if (!favorites.matches(item)) selected.delete(item.id);
+        render();
+    }, (error) => { status.textContent = error.message; }, options.onlyFavorites === true);
     const controls = make("nav");
     const download = make("button", "下载所选", { type: "button", disabled: true });
     const stop = make("button", "停止后续下载", { type: "button", hidden: true });
+    const center = make("button", "下载中心", { type: "button" });
+    center.onclick = openDownloadCenter;
     const close = make("button", "关闭", { type: "button" });
     close.onclick = () => dialog.close();
-    controls.append(download, stop, logout, close);
+    controls.append(download, stop, center, logout, close);
     const progress = make("div", "", { className: "personal-lora-download-progress", hidden: true });
-    form.append(make("strong", title), totals, searchLine, categories.bar, selectLabel, list, account, quota, status, progress, controls);
+    form.append(make("strong", title), totals, searchLine, categories.bar, favorites.bar,
+        selectLabel, list, account, quota, status, progress, controls);
     dialog.append(form);
     document.body.append(dialog);
     dialog.showModal();
-    dialog.addEventListener("close", () => dialog.remove(), { once: true });
+    dialog.addEventListener("close", () => { favorites.dispose(); dialog.remove(); }, { once: true });
 
     let result;
     let visible = [];
@@ -58,6 +67,7 @@ export function openWebsiteLibrary(onDownload) {
         download.disabled = busy || !selected.size;
         scanButton.disabled = syncButton.disabled = filter.disabled = scope.disabled = busy;
         categories.disable(busy);
+        favorites.disable(busy);
         close.disabled = downloading;
         login.disabled = logout.disabled = busy;
         selectAll.disabled = busy || !visible.length;
@@ -76,15 +86,18 @@ export function openWebsiteLibrary(onDownload) {
         if (!result) return;
         const { local_count, website_count, matched_count, missing, matched = [], unverified } = result;
         totals.hidden = false;
-        totals.textContent = "本地 " + local_count + " · 官网 " + website_count +
-            " · 已有官网同版 " + matched_count + " · 缺少 " + missing.length +
-            (unverified.length ? " · 待核对 " + unverified.length : "");
+        const favoriteCounts = favorites.only ? [matched, missing, unverified].map((items) => items.filter(favorites.matches).length) : null;
+        const [shownMatched, shownMissing, shownUnverified] = favoriteCounts ?? [matched_count, missing.length, unverified.length];
+        totals.textContent = "本地 " + local_count + (favorites.only ? " · 官网收藏 " : " · 官网 ")
+            + (favoriteCounts ? shownMatched + shownMissing + shownUnverified : website_count) +
+            " · 已有官网同版 " + shownMatched + " · 缺少 " + shownMissing +
+            (shownUnverified ? " · 待核对 " + shownUnverified : "");
         const term = filter.value.trim().toLocaleLowerCase();
         const groups = { missing, matched, unverified };
         const latest = scope.value === "latest";
         const scopes = scope.value === "all" ? Object.keys(groups) : [latest ? "missing" : scope.value];
         const cards = scopes.flatMap((state) => groups[state].filter((item) =>
-            item.title.toLocaleLowerCase().includes(term) && categories.matches(item) && (!latest || item.latest))
+            item.title.toLocaleLowerCase().includes(term) && categories.matches(item) && favorites.matches(item) && (!latest || item.latest))
             .map((item) => ({ item, state })));
         if (latest) cards.sort((a, b) => String(b.item.publishedAt ?? "").localeCompare(String(a.item.publishedAt ?? "")));
         visible = cards.filter(({ state }) => state === "missing").map(({ item }) => item);
@@ -118,7 +131,7 @@ export function openWebsiteLibrary(onDownload) {
             }
             return row;
         });
-        list.replaceChildren(...(rows.length ? rows : [make("li", "当前筛选没有匹配项。")]));
+        list.replaceChildren(...(rows.length ? rows : [make("li", favorites.only ? "收藏范围内没有匹配项" : "当前筛选没有匹配项")]));
         list.scrollTop = scroll;
         syncControls();
     }
@@ -149,12 +162,12 @@ export function openWebsiteLibrary(onDownload) {
         categories.setOptions([...fresh.missing, ...(fresh.matched ?? []), ...fresh.unverified]);
         if (latest) {
             scope.value = "latest";
-            const newest = new Set(fresh.missing.filter((item) => item.latest).map((item) => item.id));
+            const newest = new Set(fresh.missing.filter((item) => item.latest && favorites.matches(item)).map((item) => item.id));
             for (const id of selected) if (!newest.has(id)) selected.delete(id);
         }
         render();
-        const count = fresh.missing.filter((item) => item.latest).length;
-        status.textContent = latest ? "官网目录已同步 · " + count + " 个最新版本待下载"
+        const count = fresh.missing.filter((item) => item.latest && favorites.matches(item)).length;
+        status.textContent = latest ? "官网目录已同步 · " + (favorites.only ? "收藏作品 " : "") + count + " 个最新版本待下载"
             : fresh.missing.length ? "勾选缺少的卡片后下载，已下载片段会保留。"
             : "已核对的官网 LoRA 均在本地。";
     }
@@ -211,6 +224,7 @@ export function openWebsiteLibrary(onDownload) {
         let completed = 0;
         let reason = "";
         let failed = 0;
+        let paused = 0;
 
         async function downloadNext() {
             while (!stopRequested && !reason) {
@@ -238,6 +252,11 @@ export function openWebsiteLibrary(onDownload) {
                     }
                     completed++;
                 } catch (error) {
+                    if (error.code === "DOWNLOAD_PAUSED") {
+                        paused++;
+                        selected.delete(item.id);
+                        continue;
+                    }
                     failed++;
                     errors.set(item.id, error.message);
                     if (error.code === "NEW_TICKET_REQUIRED") renewals.set(item.id, false);
@@ -257,11 +276,15 @@ export function openWebsiteLibrary(onDownload) {
         render();
         const earlier = Math.max(0, errors.size - failed);
         status.textContent = "本次完成 " + completed + " 项 · 失败 " + failed + " 项" +
+            (paused ? " · " + paused + " 项已暂停，可在下载中心继续" : "") +
             (earlier ? " · 此前失败待重试 " + earlier + " 项" : "") +
             (stopRequested ? " · 已停止后续下载" : "") + (reason ? " · " + reason : "");
         void auth.refreshQuota();
     }
     download.onclick = () => run(() => downloadSelected());
     void auth.refreshQuota();
-    void run(scan);
+    void run(async () => {
+        await favorites.load();
+        await scan(options.latest === true);
+    });
 }

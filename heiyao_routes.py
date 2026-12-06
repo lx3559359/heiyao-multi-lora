@@ -2,12 +2,13 @@
 import asyncio
 from functools import partial, wraps
 import ipaddress
-import logging
 import re
 from urllib.parse import urlsplit
 
 from aiohttp import web
 
+from .download_jobs import DownloadJobs
+from .favorite_works import FavoriteWorks
 from .heiyao_import import HeiyaoError, Site, UUID
 from .heiyao_versions import inspect_slot
 from .prompt_stack import lora_key
@@ -34,16 +35,8 @@ def register_website_routes(app, routes, package, state, library, head_library, 
                 local_loras=partial(lora_catalog, root, extensions))
     app.on_cleanup.append(site.close)
     transfers = {}
-    jobs = {}
-    tasks = set()
+    favorites = FavoriteWorks(state / "favorite_works.json")
     trigger_sync = asyncio.Lock()
-
-    async def stop_downloads(_app):
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-
-    app.on_shutdown.append(stop_downloads)
 
     def guarded(handler):
         @wraps(handler)
@@ -147,6 +140,17 @@ def register_website_routes(app, routes, package, state, library, head_library, 
     async def check_library(request):
         return await site.compare_library()
 
+    @routes.get("/personal-lora/site/favorites")
+    @guarded
+    async def saved_favorites(request):
+        return {"works": favorites.read()}
+
+    @routes.post("/personal-lora/site/favorites")
+    @guarded
+    async def update_favorite(request):
+        data = await body(request)
+        return {"works": favorites.set(data.get("work"), data.get("favorited"))}
+
     @routes.post("/personal-lora/site/triggers/sync")
     @guarded
     async def sync_triggers(request):
@@ -207,61 +211,34 @@ def register_website_routes(app, routes, package, state, library, head_library, 
         "library/download": download_compared,
         "update": download_new_version,
     }
+    jobs = DownloadJobs(state / "download_jobs.json", operations)
+    app.on_shutdown.append(jobs.close)
 
     @routes.get("/personal-lora/site/downloads")
     @guarded
     async def active_downloads(request):
-        return {"active": len(tasks)}
+        return jobs.summary()
 
     @routes.post("/personal-lora/site/downloads")
     @guarded
     async def start_download(request):
         data = await body(request)
-        job_id = data.get("jobId")
-        operation = data.get("operation")
-        args = data.get("args")
-        if (not isinstance(job_id, str) or not re.fullmatch(UUID, job_id) or not isinstance(operation, str)
-                or operation not in operations or not isinstance(args, dict) or args.get("download") is not True):
-            raise HeiyaoError("下载任务参数无效")
-        if job_id in jobs:
-            return jobs[job_id]
-        if len(tasks) >= 32:
-            raise HeiyaoError("下载队列已满，稍后可重试", 429, "DOWNLOAD_QUEUE_BUSY")
-        if len(jobs) >= 128:
-            done = next((key for key, item in jobs.items() if item["phase"] in {"done", "error"}), None)
-            if done is not None:
-                del jobs[done]
-        job = jobs[job_id] = {"phase": "prepare", "received": 0, "total": None}
-
-        def report(phase, received=0, total=None):
-            job.update(phase=phase, received=received, total=total)
-
-        async def run_download():
-            try:
-                receipt = await operations[operation](args, report)
-                job.update(phase="done", receipt=receipt)
-            except HeiyaoError as error:
-                job.update(phase="error", message=str(error), code=error.code)
-                logging.getLogger(__name__).info("黑曜 LoRA 下载任务结束：%s", error.code)
-            except (OSError, TypeError, ValueError):
-                job.update(phase="error", message="无法完成下载。请检查本地空间、路径和官网连接后重试",
-                           code="DOWNLOAD_FAILED")
-                logging.getLogger(__name__).warning("黑曜 LoRA 下载任务未完成", exc_info=True)
-            except Exception:
-                job.update(phase="error", message="下载任务异常，请重试", code="DOWNLOAD_FAILED")
-                logging.getLogger(__name__).exception("黑曜 LoRA 下载任务异常")
-
-        task = asyncio.create_task(run_download())
-        tasks.add(task)
-        task.add_done_callback(tasks.discard)
-        return job
+        return jobs.start(data.get("jobId"), data.get("operation"), data.get("args"), data.get("title"))
 
     @routes.get("/personal-lora/site/downloads/{job_id}")
     @guarded
     async def download_job(request):
-        job = jobs.get(request.match_info["job_id"])
-        if job is None:
-            raise HeiyaoError("下载任务已离开队列。重新点击下载可尝试续传", 404, "DOWNLOAD_JOB_MISSING")
-        return job
+        return jobs.public(jobs.find(request.match_info["job_id"]), detail=True)
+
+    @routes.post("/personal-lora/site/downloads/{job_id}/pause")
+    @guarded
+    async def pause_download(request):
+        return jobs.pause(request.match_info["job_id"])
+
+    @routes.post("/personal-lora/site/downloads/{job_id}/retry")
+    @guarded
+    async def retry_download(request):
+        data = await body(request)
+        return jobs.retry(request.match_info["job_id"], data.get("session"), data.get("renewTicket") is True)
 
     return True

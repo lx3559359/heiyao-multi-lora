@@ -1,6 +1,7 @@
 import { api } from "../../scripts/api.js";
 
 let websiteSession;
+export const websiteEvents = new EventTarget();
 const tiers = { MONTHLY: "月度会员", QUARTERLY: "季度会员", ANNUAL: "年度会员", LIFETIME: "终身赞助" };
 
 export function make(tag, text = "", options = {}) {
@@ -39,6 +40,8 @@ const downloadPhases = {
     retry: "连接波动，正在自动重试",
     resume: "正在从上次进度续传",
     restart: "官网返回完整文件，正在重新接收",
+    authorizing: "正在确认官网授权",
+    pausing: "正在保存进度",
 };
 
 export function sizeText(bytes) {
@@ -72,8 +75,8 @@ export async function websiteDownload(path, body, container, title) {
     }
 
     try {
-        let job = await reconnect(() => websiteRequest("downloads", { jobId, operation: path, args: body }), 3);
-        while (job.phase !== "done" && job.phase !== "error") {
+        let job = await reconnect(() => websiteRequest("downloads", { jobId, operation: path, args: body, title }), 3);
+        while (!["done", "error", "paused"].includes(job.phase)) {
             let message = title + " · " + (downloadPhases[job.phase] ?? downloadPhases.prepare);
             if (job.total > 0) {
                 const percent = Math.min(100, Math.floor(job.received / job.total * 100));
@@ -87,6 +90,9 @@ export async function websiteDownload(path, body, container, title) {
             job = await reconnect(() => websiteRequest("downloads/" + jobId), 10);
         }
         if (job.phase === "error") throw Object.assign(new Error(job.message), { code: job.code });
+        if (job.phase === "paused") {
+            throw Object.assign(new Error("已暂停。可在下载中心继续这项下载。"), { code: "DOWNLOAD_PAUSED" });
+        }
         return job.receipt;
     } finally {
         row.remove();
@@ -133,6 +139,7 @@ export function websiteAccount(showMembership = true) {
 
     async function refreshQuota() {
         const session = showMembership ? websiteSession : undefined;
+        logout.hidden = !websiteSession;
         quota.hidden = !session;
         if (!session) return;
         try {

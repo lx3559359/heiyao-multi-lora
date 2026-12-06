@@ -1,4 +1,5 @@
 import { make, websiteAccount, websiteDownload, websiteRequest } from "./website_api.js";
+import { openDownloadCenter } from "./website_download_center.js";
 
 export function openWebsiteVersion(onImport, showMembership, update) {
     const dialog = make("dialog", "", { className: "personal-lora-dialog personal-lora-website" });
@@ -27,7 +28,9 @@ export function openWebsiteVersion(onImport, showMembership, update) {
         { type: "button", disabled: true });
     const downloadButton = make("button", "只下载", { type: "button", disabled: true });
     const close = make("button", "关闭");
-    controls.append(downloadButton, importButton, logout, close);
+    const center = make("button", "下载中心", { type: "button" });
+    center.onclick = openDownloadCenter;
+    controls.append(downloadButton, importButton, center, logout, close);
     const progress = make("div", "", { className: "personal-lora-download-progress", hidden: true });
     form.append(heading, searchLine, localVersion, remoteVersion, mode, prompt, account, quota, status, progress, controls);
     dialog.append(form);

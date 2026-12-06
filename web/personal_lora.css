@@ -637,3 +637,92 @@ label.personal-lora-catalog-cover {
     min-height: 80px;
     max-height: 155px;
 }
+
+.personal-lora-favorite-tools {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px 14px;
+}
+
+.personal-lora-queue-list {
+    display: grid;
+    gap: 8px;
+    max-height: min(56dvh, 550px);
+    overflow: auto;
+    padding: 4px;
+    margin: 0;
+    list-style: none;
+}
+
+.personal-lora-queue-list:empty {
+    display: none;
+}
+
+.personal-lora-queue-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 7px 12px;
+    padding: 10px 12px;
+    border: 1px solid #505f8b;
+    border-radius: 8px;
+    background: linear-gradient(145deg, #223454, #141b32 56%, #302249);
+}
+
+.personal-lora-queue-row[hidden],
+.personal-lora-queue-row [hidden] {
+    display: none;
+}
+
+.personal-lora-queue-row strong,
+.personal-lora-queue-message {
+    overflow-wrap: anywhere;
+}
+
+.personal-lora-queue-row progress {
+    width: 100%;
+    accent-color: #8de4ff;
+}
+
+.personal-lora-queue-row small {
+    font-variant-numeric: tabular-nums;
+    color: #d8eaff;
+    text-align: right;
+}
+
+.personal-lora-queue-phase {
+    padding: 3px 7px;
+    border: 1px solid #748cbd;
+    border-radius: 5px;
+    color: #d7ecff;
+    white-space: nowrap;
+}
+
+.personal-lora-queue-phase[data-phase="error"] {
+    border-color: #9f665c;
+    color: #ffd3ae;
+}
+
+.personal-lora-queue-phase[data-phase="paused"] {
+    border-color: #8b7fab;
+    color: #e7d8ff;
+}
+
+.personal-lora-queue-message,
+.personal-lora-queue-actions {
+    grid-column: 1 / -1;
+}
+
+.personal-lora-queue-message:empty,
+.personal-lora-queue-actions:not(:has(> :not([hidden]))) {
+    display: none;
+}
+
+.personal-lora-queue-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 7px;
+    justify-content: flex-end;
+    align-items: center;
+}

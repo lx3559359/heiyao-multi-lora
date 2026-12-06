@@ -112,7 +112,8 @@ class WebsiteTransferTests(unittest.IsolatedAsyncioTestCase):
                 await stream.prepare(request)
                 await stream.write(CHECKPOINT[:5])
                 await self.release_download_remainder.wait()
-                await stream.write(CHECKPOINT[5:])
+                if request.transport is not None and not request.transport.is_closing():
+                    await stream.write(CHECKPOINT[5:])
                 return stream
             return web.Response(body=self.download_body, status=self.download_status, headers=self.download_headers)
 
@@ -332,6 +333,31 @@ class WebsiteTransferTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.range_headers[-1], "bytes=5-")
         self.assertEqual(self.ticket_requests, 1)
         self.assertFalse(partials[0].exists())
+
+    async def test_pause_and_resume_same_process_uses_retained_bytes_and_same_ticket(self):
+        session = await self.site.login("test-account", "local-test-credential")
+        reached_prefix = asyncio.Event()
+        release = self.release_download_remainder = asyncio.Event()
+
+        def report(phase, received=0, total=None):
+            if phase == "file" and received == 5:
+                reached_prefix.set()
+
+        pending = asyncio.create_task(self.site.import_weight(RESOURCE, session, allow_download=True, progress=report))
+        await asyncio.wait_for(reached_prefix.wait(), 3)
+        pending.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await pending
+        resource = await self.site.resource(RESOURCE)
+        partial = self.site.partial_path(resource.sha256, resource.size)
+        self.assertEqual(partial.read_bytes(), CHECKPOINT[:5])
+        self.release_download_remainder = None
+        self.resume_after_disconnect = True
+        release.set()
+        name, _, _ = await self.site.get_weight(RESOURCE, session, allow_download=True)
+        self.assertEqual(self.range_headers, [None, "bytes=5-"])
+        self.assertEqual(self.ticket_requests, 1)
+        self.assertEqual((self.root / name).read_bytes(), CHECKPOINT)
 
     async def test_full_response_restarts_a_partial_without_appending_duplicate_bytes(self):
         resource = await self.site.resource(RESOURCE)
