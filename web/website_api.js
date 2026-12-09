@@ -39,7 +39,7 @@ const downloadPhases = {
     verify: "正在校验权重",
     retry: "连接波动，正在自动重试",
     resume: "正在从上次进度续传",
-    restart: "官网返回完整文件，正在重新接收",
+    restart: "服务端返回完整文件，正在重新接收",
     authorizing: "正在确认官网授权",
     pausing: "正在保存进度",
 };

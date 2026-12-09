@@ -726,3 +726,115 @@ label.personal-lora-catalog-cover {
     justify-content: flex-end;
     align-items: center;
 }
+
+.personal-lora-toolbar-menu {
+    position: fixed;
+    inset: auto;
+    margin: 0;
+    padding: 5px;
+    min-width: 118px;
+    max-width: calc(100vw - 16px);
+    border: 1px solid var(--border-color, #505259);
+    border-radius: 8px;
+    background: var(--comfy-menu-bg, #222327);
+    color: var(--fg-color, #eee);
+    box-shadow: 0 8px 24px #0006;
+}
+
+.personal-lora-toolbar-menu:popover-open {
+    display: grid;
+    gap: 3px;
+}
+
+.personal-lora-toolbar-menu button {
+    text-align: left;
+}
+
+.personal-lora-civitai-header,
+.personal-lora-civitai-key nav {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+}
+
+.personal-lora-civitai-pane:not([hidden]) {
+    display: grid;
+    gap: 9px;
+    min-height: 0;
+}
+
+.personal-lora-civitai-filters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 15px;
+}
+
+.personal-lora-civitai .personal-lora-catalog-cover {
+    width: 100%;
+    padding: 0;
+    overflow: hidden;
+}
+
+.personal-lora-civitai .personal-lora-catalog-grid {
+    max-height: min(57vh, 620px);
+}
+
+.personal-lora-civitai [aria-label="下载目标槽位"] {
+    max-width: min(34vw, 260px);
+}
+
+.personal-lora-civitai-examples {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(140px, 100%), 1fr));
+    grid-auto-rows: clamp(110px, 19vh, 205px);
+    gap: 8px;
+    overflow: auto;
+    max-height: min(42vh, 440px);
+    overscroll-behavior: contain;
+}
+
+.personal-lora-civitai-examples a {
+    display: grid;
+    place-items: center;
+    min-height: 0;
+    overflow: hidden;
+    background: #0002;
+    border-radius: 6px;
+}
+
+.personal-lora-civitai-examples img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+}
+
+.personal-lora-civitai-trigger {
+    min-width: 0;
+    padding: 6px 8px;
+    border: 1px solid #426079;
+    border-radius: 5px;
+    color: inherit;
+    background: #0e1826;
+}
+
+.personal-lora-civitai-key summary {
+    cursor: pointer;
+}
+
+.personal-lora-civitai-key-help {
+    margin-top: 8px;
+    padding: 7px 9px;
+    border: 1px solid #426079;
+    border-radius: 5px;
+    line-height: 1.55;
+}
+
+.personal-lora-civitai-key-help ol {
+    margin: 6px 0;
+    padding-inline-start: 22px;
+}
+
+.personal-lora-civitai-key-help a {
+    color: #9bdcff;
+}

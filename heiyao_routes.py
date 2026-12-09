@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 
 from aiohttp import web
 
+from .civitai import Civitai
 from .download_jobs import DownloadJobs
 from .favorite_works import FavoriteWorks
 from .heiyao_import import HeiyaoError, Site, UUID
@@ -33,7 +34,8 @@ def register_website_routes(app, routes, package, state, library, head_library, 
         return False
     site = Site(root, state, index_path=package / "data" / "heiyao_verified_weights.json",
                 local_loras=partial(lora_catalog, root, extensions))
-    app.on_cleanup.append(site.close)
+    civitai = Civitai(root, state)
+    app.on_cleanup.extend((site.close, civitai.close))
     transfers = {}
     favorites = FavoriteWorks(state / "favorite_works.json")
     trigger_sync = asyncio.Lock()
@@ -58,6 +60,44 @@ def register_website_routes(app, routes, package, state, library, head_library, 
         if not isinstance(data, dict):
             raise HeiyaoError("官网导入参数格式错误")
         return data
+
+    @routes.get("/personal-lora/site/civitai/search")
+    @guarded
+    async def civitai_search(request):
+        return await civitai.search(request.query.get("q", "").strip(), request.query.get("base", "").strip(),
+                                    request.query.get("cursor", ""), request.query.get("mature") == "true",
+                                    anonymous_only=request.query.get("anonymous") == "true")
+
+    @routes.get("/personal-lora/site/civitai/model/{model_id}")
+    @guarded
+    async def civitai_detail(request):
+        return await civitai.detail(request.match_info["model_id"], request.query.get("mature") == "true")
+
+    @routes.post("/personal-lora/site/civitai/access")
+    @guarded
+    async def civitai_access(request):
+        versions = (await body(request)).get("versions")
+        if (not isinstance(versions, list) or not 1 <= len(versions) <= 12
+                or any(not isinstance(version, dict) for version in versions)):
+            raise HeiyaoError("Civitai 版本权限查询参数无效")
+        statuses = await asyncio.gather(*(civitai.download_access(version.get("id"), version.get("fileId"))
+                                          for version in versions))
+        return {"versions": {str(version.get("id")): status for version, status in zip(versions, statuses)}}
+
+    @routes.post("/personal-lora/site/civitai/key")
+    @guarded
+    async def civitai_key(request):
+        return civitai.authorize((await body(request)).get("key"))
+
+    async def download_civitai(data, progress=None):
+        if data.get("download") is not True:
+            raise HeiyaoError("请选择 Civitai LoRA 版本并确认下载")
+        return await civitai.download(data.get("id"), data.get("sha256"), progress)
+
+    @routes.post("/personal-lora/site/civitai/download")
+    @guarded
+    async def civitai_download(request):
+        return await download_civitai(await body(request))
 
     @routes.get("/personal-lora/site/search")
     @guarded
@@ -210,6 +250,7 @@ def register_website_routes(app, routes, package, state, library, head_library, 
         "import": lambda data, report: import_model(data, progress=report),
         "library/download": download_compared,
         "update": download_new_version,
+        "civitai/download": download_civitai,
     }
     jobs = DownloadJobs(state / "download_jobs.json", operations)
     app.on_shutdown.append(jobs.close)

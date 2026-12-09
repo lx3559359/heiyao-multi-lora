@@ -1,11 +1,21 @@
 import { websiteEvents } from "./website_api.js";
 
-export function catalogCard(make, item, { checked, onSelect, onDetails, status } = {}) {
+export function catalogCard(make, item, { checked, onSelect, onDetails, onOpen, metadata, status } = {}) {
     const card = make("li", "", { className: "personal-lora-catalog-card" });
-    const trigger = make(onSelect ? "label" : "div", "", { className: "personal-lora-catalog-cover" });
+    const trigger = make(onOpen ? "button" : onSelect ? "label" : "div", "",
+        { className: "personal-lora-catalog-cover" });
+    if (onOpen) {
+        trigger.type = "button";
+        trigger.setAttribute("aria-label", "查看 " + item.title);
+        trigger.onclick = onOpen;
+        if (!item.poster) trigger.textContent = "暂无封面";
+    }
     if (item.poster) {
         const image = make("img", "", { alt: "", loading: "lazy", decoding: "async", referrerPolicy: "no-referrer" });
-        image.addEventListener("error", () => image.remove(), { once: true });
+        image.addEventListener("error", () => {
+            image.remove();
+            if (onOpen) trigger.textContent = "暂无封面";
+        }, { once: true });
         image.src = item.poster;
         trigger.append(image);
     }
@@ -18,7 +28,7 @@ export function catalogCard(make, item, { checked, onSelect, onDetails, status }
     if (status) trigger.append(make("span", status, { className: "personal-lora-catalog-state" }));
     const title = make("strong", item.title);
     title.title = item.title;
-    const meta = [item.version, item.bytes > 0 ? (item.bytes / 1024 ** 2).toFixed(1) + " MiB" : ""]
+    const meta = metadata ?? [item.version, item.bytes > 0 ? (item.bytes / 1024 ** 2).toFixed(1) + " MiB" : ""]
         .filter(Boolean).join(" · ");
     card.append(trigger, title);
     if (meta) card.append(make("small", meta));

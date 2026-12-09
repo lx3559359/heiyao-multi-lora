@@ -53,6 +53,8 @@ class DownloadJobs:
 
     def public(self, job, *, detail=False):
         result = {key: job[key] for key in self.public_fields if key in job}
+        if job["operation"] == "civitai/download":
+            result["source"] = "civitai"
         if detail and "receipt" in job:
             result["receipt"] = job["receipt"]
         return result

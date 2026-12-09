@@ -108,7 +108,7 @@ async def get_catalog(request):
                               "head_defaults": HEAD_LIBRARY.read(), "dynamic_slots": True, "website_import": WEBSITE_IMPORT,
                               "website_membership": WEBSITE_IMPORT, "website_updates": WEBSITE_IMPORT,
                               "website_library": WEBSITE_IMPORT, "website_trigger_sync": WEBSITE_IMPORT,
-                              "website_download_center": WEBSITE_IMPORT})
+                              "website_download_center": WEBSITE_IMPORT, "civitai_search": WEBSITE_IMPORT})
 
 
 @routes.put("/personal-lora/default")

@@ -1,5 +1,6 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
+import { openCivitai } from "./civitai.js";
 import { openWebsiteVersion } from "./website_import.js";
 import { openWebsiteCatalog } from "./website_catalog.js";
 import { websiteEvents, websiteRequest } from "./website_api.js";
@@ -141,10 +142,39 @@ async function editTrigger(row, refresh, changed) {
     dialog.showModal();
 }
 
+function toolbarMenu(label, buttons) {
+    const opener = element("button", "", label);
+    opener.type = "button";
+    opener.setAttribute("aria-expanded", "false");
+    const popup = element("div");
+    popup.className = "personal-lora-toolbar-menu";
+    popup.setAttribute("popover", "auto");
+    popup.append(...buttons);
+    opener.onclick = () => {
+        if (popup.matches(":popover-open")) {
+            popup.hidePopover();
+            return;
+        }
+        popup.showPopover();
+        const anchor = opener.getBoundingClientRect();
+        const left = Math.min(anchor.left, window.innerWidth - popup.offsetWidth - 8);
+        const top = anchor.bottom + popup.offsetHeight + 8 <= window.innerHeight
+            ? anchor.bottom + 4 : anchor.top - popup.offsetHeight - 4;
+        popup.style.left = Math.max(8, left) + "px";
+        popup.style.top = Math.max(8, top) + "px";
+    };
+    popup.addEventListener("toggle", () => opener.setAttribute("aria-expanded", String(popup.matches(":popover-open"))));
+    popup.addEventListener("click", (event) => {
+        if (event.target.closest("button") && popup.matches(":popover-open")) popup.hidePopover();
+    });
+    return { opener, popup };
+}
+
 function addSlots(node, name, inputData) {
     const advertised = inputData?.[1]?.default;
     const initial = advertised && advertised !== "[]" ? advertised : "[{}, {}]";
     let rows = parseRows(initial);
+    let currentSlot;
     let catalog = { loras: [], defaults: {} };
     let catalogLoaded = false;
     let timer;
@@ -186,7 +216,17 @@ function addSlots(node, name, inputData) {
     favorites.onclick = () => openFavoriteWorks(() => openWebsiteLibrary(
         () => changes.dispatchEvent(new Event("catalog")), { onlyFavorites: true, latest: true },
     ));
-    actions.append(library, website, downloads, favorites, sync, add);
+    const civitai = element("button", "", "Civitai 搜索");
+    civitai.type = "button";
+    civitai.hidden = true;
+    const canGroupActions = typeof HTMLElement.prototype.showPopover === "function";
+    const findMenu = canGroupActions ? toolbarMenu("找 LoRA", [website, civitai]) : null;
+    const moreMenu = canGroupActions ? toolbarMenu("更多", [downloads, library, favorites, sync]) : null;
+    if (findMenu && moreMenu) {
+        actions.append(add, findMenu.opener, moreMenu.opener, findMenu.popup, moreMenu.popup);
+    } else {
+        actions.append(add, website, civitai, downloads, library, favorites, sync);
+    }
     toolbar.append(brand, actions);
 
     const cards = element("div");
@@ -260,6 +300,9 @@ function addSlots(node, name, inputData) {
         const number = index + 1;
         const card = element("article");
         card.className = "personal-lora-card";
+        for (const event of ["focusin", "pointerdown"]) {
+            card.addEventListener(event, () => { currentSlot = row; });
+        }
         const label = element("span", "槽位 " + number, "槽位 " + number);
         label.className = "personal-lora-slot-label";
         const remove = element("button", "删除槽位 " + number, "×");
@@ -370,10 +413,15 @@ function addSlots(node, name, inputData) {
         add.disabled = reachedLegacyLimit;
         const local = ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname);
         website.hidden = reachedLegacyLimit || !catalog.website_import || !local;
+        civitai.hidden = !catalog.civitai_search || !local;
         library.hidden = !catalog.website_library || !local;
         sync.hidden = !catalog.website_trigger_sync || !local;
         downloads.hidden = !catalog.website_download_center || !local;
         favorites.hidden = !catalog.website_download_center || !local;
+        if (findMenu && moreMenu) {
+            findMenu.opener.hidden = website.hidden && civitai.hidden;
+            moreMenu.opener.hidden = [library, sync, downloads, favorites].every((button) => button.hidden);
+        }
         add.title = reachedLegacyLimit
             ? "主服务重启后可添加超过 8 个槽位"
             : "新增 LoRA 槽位";
@@ -408,6 +456,31 @@ function addSlots(node, name, inputData) {
         }
         changes.dispatchEvent(new Event("catalog"));
     }, catalog.website_membership === true);
+    civitai.onclick = () => {
+        const targets = rows.slice();
+        const focused = targets.indexOf(currentSlot);
+        const empty = targets.findIndex((row) => !row.name);
+        const index = targets.length ? Math.max(0, focused >= 0 ? focused : empty) : -1;
+        openCivitai(targets, index, (result, row) => {
+            if (disposed) return;
+            if (row && !rows.includes(row)) {
+                message.textContent = "权重已下载，原槽位已删除。可从本地列表重新选择。";
+                return;
+            }
+            editStack(() => {
+                if (!row) {
+                    row = blankRow(Boolean(result.prompt));
+                    rows.push(row);
+                }
+                if (!row.name) row.inject = Boolean(result.prompt);
+                row.name = result.name;
+                row.enabled = true;
+                if (result.prompt) row.overrides[result.name] ??= result.prompt;
+                currentSlot = row;
+            });
+            changes.dispatchEvent(new Event("catalog"));
+        });
+    };
     sync.onclick = async () => {
         sync.disabled = true;
         syncStatus.textContent = "正在核对本地权重并同步官网两档触发词…";

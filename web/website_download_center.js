@@ -97,7 +97,7 @@ export function openDownloadCenter(options = {}) {
         rows.set(id, entry);
         pause.onclick = () => act(id, "pause", {});
         retry.onclick = () => {
-            if (!auth.session) {
+            if (entry.job.source !== "civitai" && !auth.session) {
                 auth.requireLogin();
                 status.textContent = "请先登录官网，任务会保留在下载中心";
                 return;
