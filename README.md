@@ -118,7 +118,7 @@ standing under a wisteria pergola in a quiet ancient courtyard, full-body compos
 
 1. 登录 [Civitai 账户安全设置](https://civitai.com/user/account/security)，进入 **Security & Apps → API Keys**，点击 **Add API key**。
 2. 给密钥取名。如果页面提供权限预设，选择 **Read Only**。创建后复制完整密钥。
-3. 展开 **Civitai 下载授权**，输入密钥并点 **使用密钥**，再返回版本页。界面输入的密钥只在当前后端会话生效。也可以在启动 ComfyUI 前设置环境变量 `CIVITAI_TOKEN`。
+3. 展开 **Civitai 下载授权**，输入密钥并点 **使用密钥**，再返回版本页。界面输入的密钥只在当前后端会话生效。
 
 浏览公开目录无需登录。下载权限取决于你的 Civitai 账号和所选版本。
 

@@ -3,7 +3,6 @@ import asyncio
 from collections import OrderedDict
 from dataclasses import dataclass
 import math
-import os
 from pathlib import PureWindowsPath
 import re
 from time import monotonic
@@ -110,7 +109,7 @@ class Civitai:
         self.session = None
         self.download_slots = asyncio.Semaphore(2)
         self.origin = origin
-        self.token = os.getenv("CIVITAI_TOKEN") or ""
+        self.token = ""
         self.locks = WeakValueDictionary()
         self.access_slots = asyncio.Semaphore(6)
         self.access_locks = WeakValueDictionary()

@@ -3,6 +3,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from aiohttp import web
 from aiohttp.test_utils import TestServer
@@ -87,6 +88,16 @@ class CivitaiTests(unittest.IsolatedAsyncioTestCase):
             self.fail(f"Civitai provider is missing: {error}")
         self.provider = Civitai(self.root, self.data, origin=str(self.server.make_url("/")).rstrip("/"))
         self.addAsyncCleanup(self.provider.close)
+
+    async def test_civitai_requires_explicit_session_authorization(self):
+        from civitai import Civitai
+
+        with patch.dict("os.environ", {"CIVITAI_TOKEN": "environment-test-key"}):
+            provider = Civitai(self.root, self.data)
+
+        self.assertEqual(provider.token, "")
+        provider.authorize("session-test-key")
+        self.assertEqual(provider.token, "session-test-key")
 
     async def test_lora_search_retains_cover_base_and_cursor(self):
         result = await self.provider.search("ink", "SDXL 1.0", "", False)
